@@ -60,9 +60,9 @@ def _normalise_brand(value: str) -> str:
 class EvidenceStore:
     """Owns read-only database connections and canonical request records."""
 
-    def __init__(self, data_dir: Path | str | None = None):
+    def __init__(self, data_dir: Path | str | None = None, *, request_source: Path | str | None = None):
         self.data_dir = Path(data_dir or Path(__file__).resolve().parents[2] / "dataset").resolve()
-        self._requests = self._load_requests()
+        self._requests = self._load_requests(request_source)
         self._connections: dict[str, sqlite3.Connection] = {}
         try:
             for key, (filename, _table) in DB_TABLES.items():
@@ -76,8 +76,8 @@ class EvidenceStore:
             self.close()
             raise
 
-    def _load_requests(self) -> dict[str, MarketingRequest]:
-        path = self.data_dir / "marketing_requests.csv"
+    def _load_requests(self, request_source: Path | str | None = None) -> dict[str, MarketingRequest]:
+        path = Path(request_source) if request_source is not None else self.data_dir / "marketing_requests.csv"
         if not path.is_file():
             raise EvidenceDataError(f"Marketing request file not found: {path}")
         requests: dict[str, MarketingRequest] = {}
