@@ -26,7 +26,7 @@ Exactly eight SQLite database files were inspected in read-only mode for this au
 | `delivery_report.sqlite` / `delivery_report` | 2,155 | `delivery_id` | `scope_id`, `delivery_date`, impressions, clicks, interactions, video starts, spend, and `ad_id`; actual ad delivery observations. |
 | `outcome_reports.sqlite` / `outcome_reports` | 4,571 | `report_id` | `delivery_id`, event, stage, count, `reported_on`, `settles_on`, and measurement definition; funnel and qualifying outcome observations. A unique index exists in addition to the primary key. |
 | `secondary_reports.sqlite` / `secondary_reports` | 2,193 | `report_id` | `delivery_id`, metric, numerator, denominator, `window_days`, `reported_on`, and `settles_on`; secondary-limit evidence. A unique index exists in addition to the primary key. |
-| `ad_limits.sqlite` / `ad_limits` | 792 | `limit_id` | optional `scope_id`, optional `ad_id`, `max_spend_usd`, `remaining_capacity`, `effective_on`, `reported_on`, and reason; ad/scope-specific spending and fulfillment limits. |
+| `ad_limits.sqlite` / `ad_limits` | 792 | `limit_id` | required `scope_id`, required `ad_id`, nullable `max_spend_usd`, nullable `remaining_capacity`, `effective_on`, `reported_on`, and reason; ad/scope-specific spending and fulfillment limits. At least one numeric limit is present per row. |
 | `ab_tests.sqlite` / `ab_tests` | 210 | composite: `comparison_id`, `arm_id`, `delivery_id` | assignment method, changed element, held-fixed fields, and `reported_on`; one row associates a delivery to an arm in a comparison. |
 | `video_segment_metrics.sqlite` / `video_segment_metrics` | 594 | `segment_report_id` | `delivery_id`, segment start/end milliseconds, playbacks at start/end, CTA clicks, and `reported_on`; observed segment engagement, not outcome proof. |
 
@@ -40,10 +40,10 @@ The verified file count is **8**: `ads.sqlite`, `case_scopes.sqlite`, `delivery_
 2. A scope's `scope_id` joins to `delivery_report.scope_id` (1,236 distinct delivered scope IDs; every delivery scope exists).
 3. Join each delivery's `ad_id` to `ads.ad_id` (all 221 observed delivery ad IDs resolve). Use `ads.ad_source` to distinguish the campaign's own ads (`campaign`) from peers (`peer`); there are 207 campaign ads and 14 peer ads.
 4. Join each performance table to `delivery_report.delivery_id`. All report, A/B, and segment delivery IDs resolve to deliveries. Outcome and secondary tables can have multiple rows per delivery; never assume one report per delivery.
-5. `ad_limits.scope_id` resolves to scopes and `ad_limits.ad_id` resolves to catalog ads for all non-null references. A limit can target a scope, an ad, or both; respect its effective/report dates and reason.
+5. `ad_limits.scope_id` and `ad_limits.ad_id` are both `NOT NULL` in the supplied schema; every record resolves to a scope and catalog ad. Limits always target an exact scope/ad pair. Respect its effective/report dates and reason.
 6. A/B comparison membership is by the full triple `(comparison_id, arm_id, delivery_id)`. A test arm may include multiple deliveries; aggregate only when the tested arm and measurement are comparable.
 
-There are 169 repeated `(delivery_id,event,stage)` combinations among outcome rows and 77 repeated `(delivery_id,metric)` combinations among secondary rows. These are not key duplicates: they can represent updates or separate report states. Select/interpret by the event/metric and available reporting/settlement semantics; do not blindly sum every matching row.
+Outcome rows have 167 repeated `(delivery_id,event,stage)` groups containing 169 excess rows; secondary rows have 76 repeated `(delivery_id,metric)` groups containing 77 excess rows. These are not primary-key duplicates: they can represent updates or separate report states. Select/interpret by the event/metric and available reporting/settlement semantics; do not blindly sum every matching row.
 
 ### Campaign brief resolution
 
@@ -57,7 +57,7 @@ Requests contain numbered IDs `campaign_01` through `campaign_30`; briefs are na
 - The tables contain future dates through December 2026, so filtering by request-specific cutoff is essential. Date columns are ISO `YYYY-MM-DD` strings, so lexical comparisons are chronological for valid values.
 - `delivery_date` determines when the exposure occurred; it is not a substitute for report availability or settlement.
 
-The current baseline filters report rows by `reported_on` but does not check `settles_on` when it forms its broad evidence package. It also does not yet resolve brief ownership correctly. These are known retrieval gaps, not changes made in this audit phase.
+The baseline filters report rows by `reported_on` but does not check `settles_on` when it forms its broad evidence package. The evidence retrieval layer described below preserves these dates separately and does not merge repeated records.
 
 ## Media inventory and ad references
 
@@ -70,3 +70,23 @@ The current baseline filters report rows by `reported_on` but does not check `se
 - Clicks and video segment engagement are not the same as the client's qualifying outcome.
 - Outcome values and secondary rates must respect the request's event/metric, denominator, observation window, and report settlement state.
 - The sample request/output files are examples, not the scored release set. Do not hardcode example IDs or decisions.
+
+## Read-only evidence retrieval layer
+
+`code/evidence/` separates validated models (`models.py`), read-only access (`store.py`), and provider-compatible tool registration (`tools.py`). `EvidenceStore` loads the canonical request CSV once, rejects duplicate or malformed case IDs, and opens all eight SQLite files with URI `mode=ro` plus `PRAGMA query_only=ON`. Tool arguments accept only a `case_id`; campaign identity, budget, and `as_of` are always derived from that request. SQL table names are fixed in code and all record values use bound parameters.
+
+The allowlist registers `get_case_scope`, `get_campaign_brief`, `get_campaign_ads`, `get_ad_constraints`, `get_delivery_evidence`, `get_outcome_evidence`, `get_secondary_metric_evidence`, `get_ab_test_evidence`, and `get_video_segment_evidence`. Each database-derived record contains source database/table, primary record ID, and relevant case/campaign/scope/ad/delivery IDs and dates. The brief result contains its verified campaign ID and `campaign_briefs/<brand>.md` relative path.
+
+Brief resolution selects the unique brand on `ads.campaign_id=<canonical campaign>` and `ad_source='campaign'`, normalizes it against brief filenames, then verifies the expected campaign ID appears in the brief. This handles Barnes & Noble and excludes peer brands. Campaign ads and peers are returned separately; only campaign-owned ads have `allocation_candidate=true`.
+
+Case scope results contain only rows whose `case_id` matches the canonical request. Global rows with NULL `case_id` are excluded from case-specific evidence, and the API's diagnostic `unassigned_scopes` list is empty; source NULL identifiers are not replaced with request values. Delivery history joins through the case's scope IDs and the catalog ad ID, and includes only `delivery_date <= as_of`. Each record retains its eligibility, source, and campaign match, so comparative history is not silently presented as candidate performance. Media galleries split on newline, normalize separators, and resolve only beneath `dataset/media/`; missing files are returned with `status='missing'`, and paths outside the media root raise an explicit error.
+
+Constraints require exact `(scope_id, ad_id)` matches and both `effective_on <= as_of` and `reported_on <= as_of`. Every applicable record is retained. Repeated targets are marked `multiple_identical` or `conflicting` based on their spend/capacity values; no record is silently selected as the winner because the data has no supersession identifier.
+
+Outcome and secondary evidence filter on `reported_on <= as_of` and preserve each original report, including null values, definitions, windows, denominators, and settlement dates. `measurement_availability` reports whether a usable measured value is present; `status` separately reports settlement/window knowledge. A measured value with no explicit settlement evidence is `unknown`, never `settled` by inference from a missing `settles_on`. When a source description explicitly says the measurement window is incomplete, outcome status is `partial_window`. A missing value with a future `settles_on` is `pending`; after that date passes without a measured replacement it is `unavailable`. Secondary numerator/denominator pairs and repeated report IDs remain separate and are never pooled. The source secondary table has no measurement-definition field, so the retrieval layer does not infer a secondary partial window from prose elsewhere.
+
+Run retrieval tests without a running Ollama server:
+
+```powershell
+python -m pytest -q
+```

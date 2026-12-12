@@ -10,7 +10,7 @@ This code currently implements read-only evidence retrieval and a conservative o
 
 ## Ollama provider
 
-`code/provider/ollama_provider.py` supplies reusable Ollama chat, Pydantic-validated structured JSON, health checks, a strict allowlist tool dispatcher, retries, and usage tracking. It contains no campaign optimization decisions and does not connect mock tools to the challenge databases.
+`code/provider/ollama_provider.py` supplies reusable Ollama chat, Pydantic-validated structured JSON, health checks, a strict allowlist tool dispatcher, retries, and usage tracking. `code/evidence/` registers read-only campaign retrieval handlers with that dispatcher; neither package makes campaign optimization decisions.
 
 ### Setup and configuration
 
@@ -67,3 +67,15 @@ Common errors: connection refused means start Ollama and check `OLLAMA_BASE_URL`
 ## Existing baseline entry point
 
 `py code/main.py` remains the separate abstaining output pipeline. The Ollama provider has not been integrated into that pipeline in this phase. Do not treat its output as completed campaign recommendations, and this phase does not run it or regenerate `output.csv`.
+
+## Read-only campaign evidence tools
+
+`code/evidence/` connects the supplied CSV, SQLite databases, briefs, and media to the existing allowlisted provider. It does not optimize campaigns, generate allocations, or write to the dataset. `EvidenceStore` opens SQLite with read-only URI mode and query-only enforcement, validates the canonical request CSV, and accepts only case IDs from the model-facing tools. Tool outputs are Pydantic models, serialized by the provider as JSON-compatible tool results.
+
+The registered tool names are `get_case_scope`, `get_campaign_brief`, `get_campaign_ads`, `get_ad_constraints`, `get_delivery_evidence`, `get_outcome_evidence`, `get_secondary_metric_evidence`, `get_ab_test_evidence`, and `get_video_segment_evidence`. Each takes `{ "case_id": "case_..." }`; campaign ID and cutoff come from the request record. Handlers and output fields are defined in `code/evidence/models.py`, `store.py`, and `tools.py`.
+
+Brief lookup uses the unique campaign-owned brand, resolves the matching path, verifies it remains inside `dataset/campaign_briefs/`, and verifies the brief's campaign ID. Campaign and peer ads are separate; only campaign-owned ads are marked as allocation candidates. Media galleries are split into individual paths and constrained to `dataset/media/`. Case scope results contain only records associated with that case; globally unassigned rows are not included in case-specific evidence. Deliveries are filtered by both case scope and `delivery_date <= as_of`, and report tables by `reported_on <= as_of`.
+
+Measurement availability and settlement status are separate fields. A measured value with no explicit settlement evidence has `status="unknown"`; a non-null value and a missing `settles_on` date never imply settlement. A source description that explicitly says the window is incomplete is preserved as `partial_window`. A missing measurement with a future settlement date is pending; when that date has passed without a measured replacement, the measurement is unavailable. Repeated outcome and secondary records are returned independently; the retrieval layer never sums them or assumes the latest row supersedes earlier records. Secondary values retain their numerator, denominator, and window without pooling. Applicable ad limits must match the exact scope/ad pair and both dates; repeated identical or conflicting rows remain visible.
+
+Every database evidence item carries source database/table and primary record ID plus applicable case, campaign, scope, ad, delivery, and date fields. Brief results carry relative path and verified campaign. Run the offline retrieval suite with `python -m pytest -q`; tests do not require Ollama.
