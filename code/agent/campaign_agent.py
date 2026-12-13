@@ -11,7 +11,8 @@ from pydantic import Field
 from evidence.models import CaseArgs
 from evidence.tools import build_evidence_tool_registry
 from agent.decision_validator import validate_decision
-from agent.evidence_context import EvidenceContext, build_evidence_context
+from agent.evidence_context import (EvidenceContext, allowed_source_record_ids,
+                                    build_evidence_context)
 from agent.hard_constraints import UnsupportedHardConstraint, parse_hard_constraints
 from agent.metrics import (MetricResult, _deliveries, calculate_case_net_value,
                            calculate_cost_per_outcome, calculate_max_confirmed_outcomes,
@@ -232,18 +233,7 @@ class CampaignAgent:
 
     @staticmethod
     def _known_evidence_ids(context: EvidenceContext) -> set[str]:
-        ids = {context.case_id, f"{context.case_id}:question", context.request.campaign_id, context.brief.relative_path,
-               context.brief.provenance.record_id}
-        for ad in (*context.campaign_ads, *context.peer_ads):
-            ids.update((ad.ad_id, ad.provenance.record_id))
-        for family in (context.scopes, context.ad_constraints, context.delivery, context.outcomes,
-                       context.secondary_metrics, context.ab_tests, context.video_segments):
-            for record in family:
-                provenance = getattr(record, "provenance", None)
-                if provenance is not None:
-                    ids.add(provenance.record_id)
-        ids.update(record.comparison_id for record in context.ab_tests)
-        return ids
+        return allowed_source_record_ids(context)
 
     def _proposal_safety_errors(self, proposal: CampaignProposal, context: EvidenceContext) -> list[str]:
         errors: list[str] = []
@@ -307,9 +297,11 @@ class CampaignAgent:
             if comparison_id not in {row.comparison_id for row in context.ab_tests}:
                 errors.append(f"analyzed comparison {comparison_id!r} is absent from case evidence")
                 continue
-            if comparison_id not in cited_refs:
-                errors.append(f"analyzed comparison {comparison_id!r} must be cited in evidence_refs_json")
-            _comparison, comparison_errors, _refs = self._analyze_comparison(context, comparison_id)
+            _comparison, comparison_errors, comparison_refs = self._analyze_comparison(context, comparison_id)
+            missing_refs = set(comparison_refs) - cited_refs
+            if missing_refs:
+                errors.append(f"analyzed comparison {comparison_id!r} must cite its source record IDs: "
+                              f"{', '.join(sorted(missing_refs))}")
             errors.extend(comparison_errors)
         candidate_ads = set(known_ads)
         for comparison in proposal.proposed_comparisons:
@@ -329,7 +321,7 @@ class CampaignAgent:
         pairs = sorted({(item.ad_variant_id, item.scope.scope_id) for item in allocations})
         metrics: list[PlacementMetrics] = []
         generated_refs: dict[str, str] = {
-            req.case_id: "Canonical request and cutoff",
+            f"{req.case_id}:question": "Canonical request and cutoff",
             context.brief.provenance.record_id: "Verified campaign brief",
         }
         for ad_id, scope_id in pairs:
@@ -486,6 +478,6 @@ class CampaignAgent:
         return CampaignDecision(
             case_id=request.case_id, allocations=[], unallocated_budget_usd=request.budget_usd,
             decision_metrics=[], creative_recommendations=[], comparisons=[],
-            evidence_refs=[EvidenceReference(source_id=request.case_id, detail="Canonical request")],
+            evidence_refs=[EvidenceReference(source_id=f"{request.case_id}:question", detail="Canonical request")],
             rationale=rationale,
         )

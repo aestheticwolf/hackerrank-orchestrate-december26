@@ -20,6 +20,7 @@ from .amount_basis import (AdditionalSpendAuthorization, ApprovedSpendCap,
                            RequestFixedReservation, fixed_allocation_basis,
                            request_total_basis, resolve_amount_bases,
                            rollout_amount_conflicts)
+from .evidence_context import allowed_source_record_ids
 
 
 def _finite_decimal(value, label: str, errors: list[str]) -> Decimal | None:
@@ -365,20 +366,26 @@ def validate_decision(decision: CampaignDecision, context) -> list[str]:
         if unallocated != expected_unallocated:
             errors.append(f"unallocated budget must equal budget minus allocations ({expected_unallocated})")
 
-    evidence_ids = {req.case_id, f"{req.case_id}:question", req.campaign_id,
-                    context.brief.relative_path, context.brief.provenance.record_id}
+    # Rebuild from canonical provenance rather than accepting convenient aliases
+    # such as a bare case/ad ID or a database/category name.
+    evidence_ids = allowed_source_record_ids(context)
     evidence_dates = {}
     for ad in (*context.campaign_ads, *context.peer_ads):
-        evidence_ids.add(ad.ad_id)
-        evidence_ids.add(ad.provenance.record_id)
+        provenance = getattr(ad, "provenance", None)
+        if provenance is not None:
+            record_id = getattr(provenance, "record_id", None)
+            if record_id:
+                evidence_dates[record_id] = (getattr(provenance, "reported_on", None)
+                                             or getattr(provenance, "effective_on", None))
     for family in (context.scopes, context.ad_constraints, context.delivery, context.outcomes,
                    context.secondary_metrics, context.ab_tests, context.video_segments):
         for record in family:
             provenance = getattr(record, "provenance", None)
             if provenance is not None:
-                evidence_ids.add(provenance.record_id)
-                evidence_dates[provenance.record_id] = provenance.reported_on or provenance.effective_on
-    evidence_ids.update(r.comparison_id for r in context.ab_tests)
+                record_id = getattr(provenance, "record_id", None)
+                if record_id:
+                    evidence_dates[record_id] = (getattr(provenance, "reported_on", None)
+                                                 or getattr(provenance, "effective_on", None))
     for reference in decision.evidence_refs:
         if reference.source_id not in evidence_ids:
             errors.append(f"evidence reference {reference.source_id!r} is absent from this case context")

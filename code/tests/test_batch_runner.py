@@ -325,6 +325,54 @@ def test_batch_runner_accepts_campaign_agent_result_with_passed_validation_statu
     assert checkpoint["cases"]["case_1"]["validation_status"] == "passed"
 
 
+def test_batch_runner_rejects_and_does_not_publish_invalid_request_citation(tmp_path):
+    from evidence import EvidenceStore
+    from provider.ollama_provider import OllamaConfig, OllamaProvider
+
+    _temp_dataset, requests = write_inputs(tmp_path / "inputs", ["case_37"])
+    bad_citation = json.dumps({
+        "allocations": [], "creative_recommendations": [], "analyzed_comparison_ids": [],
+        "proposed_comparisons": [],
+        "evidence_refs": [{"source_id": "case_37", "detail": "Canonical request"}],
+        "rationale": "Preserve the budget because evidence is insufficient.",
+    })
+
+    class MockClient:
+        def chat(self, **_kwargs):
+            return SimpleNamespace(
+                model="mock-model:1b",
+                message=SimpleNamespace(role="assistant", content=bad_citation),
+                done_reason="stop", prompt_eval_count=10, eval_count=20,
+                total_duration=1, eval_duration=1, load_duration=0)
+
+    class OneCaseStore:
+        def __init__(self, path):
+            self.inner = EvidenceStore(path)
+            self.case_ids = ("case_37",)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def close(self):
+            self.inner.close()
+
+    config = OllamaConfig(model="mock-model:1b", max_retries=0)
+    runner = batch.BatchRunner(
+        repo_root=ROOT, dataset_dir=ROOT / "dataset", requests_csv=requests,
+        contract_csv=ROOT / "dataset" / "output.csv", output_csv=tmp_path / "published.csv",
+        trace_dir=tmp_path / "traces", state_dir=tmp_path / "state", expected_count=1,
+        config=config, store_factory=OneCaseStore,
+        provider_factory=lambda cfg: OllamaProvider(cfg, client=MockClient()),
+        revision_getter=lambda _root: "citation-regression-test")
+    result = runner.execute()
+    checkpoint = json.loads(runner.checkpoint_path.read_text(encoding="utf-8"))
+    record = checkpoint["cases"]["case_37"]
+    assert result["status"] == "incomplete"
+    assert record["publishable"] is False
+    assert "case_37' is absent from this case context" in record["error_information"]
+    assert not runner.output_csv.exists()
+
+
 def test_safe_blocked_no_allocation_row_is_preserved_without_model_calls(tmp_path):
     ids = ["case_52"]
     blocked = outcome("case_52", status="blocked", validation_status="blocked")

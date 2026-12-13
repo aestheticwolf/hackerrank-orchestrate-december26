@@ -103,8 +103,30 @@ def test_prompt_requires_exact_provenance_ids_and_case88_evidence_semantics():
     assert "A delivery_id is not an outcome or secondary report ID" in instructions
     assert "does not establish settlement" in instructions
     assert "Measurement availability and settlement status are separate" in instructions
-    assert "ad-limit_13 is an $81 spending cap, not a fixed rollout amount" in instructions
-    assert "$22 per arm plus $6 setup pricing is test-only" in instructions
+    assert "For case_88" not in instructions
+    assert "ad-limit_13" not in instructions
+
+
+def test_case_specific_prompt_safeguards_are_injected_only_with_matching_evidence(store):
+    from agent.evidence_context import build_evidence_context
+
+    case37_payload = build_evidence_context(store, "case_37").evidence_payload()
+    case37_prompt = "\n".join(message["content"] for message in proposal_messages(case37_payload))
+    assert "case_88" not in case37_prompt
+    assert "For case_88, ad-limit_13" not in case37_prompt
+    assert "ad-limit_13" not in case37_payload["allowed_source_record_ids"]
+    assert "$81" not in case37_prompt
+
+    case88_payload = build_evidence_context(store, "case_88").evidence_payload()
+    case88_system = proposal_messages(case88_payload)[0]["content"]
+    assert "For case_88, ad-limit_13 is an $81 spending cap, not a fixed rollout amount" in case88_system
+    assert "$22 per arm plus $6 setup pricing is test-only" in case88_system
+    assert "Neither item authorizes an arbitrary positive rollout amount" in case88_system
+
+    # The case ID alone is insufficient; its specifically named source record
+    # and matching values/text must be present in the evidence payload.
+    case88_payload["allowed_source_record_ids"].remove("ad-limit_13")
+    assert "ad-limit_13" not in proposal_messages(case88_payload)[0]["content"]
 
 
 def test_case88_payload_allowlist_contains_only_provenance_record_ids(store):
@@ -165,6 +187,36 @@ def test_case88_unsettled_outcomes_remain_unconfirmed_in_payload_and_metrics(sto
         payload_record = next(item for item in context.evidence_payload()[evidence_family]
                               if item["report_id"] == record.report_id)
         assert payload_record["status"] == "unknown"
+
+
+def test_case37_request_citation_requires_exact_allowlisted_question_source(store):
+    from agent.decision_validator import validate_decision
+    from agent.evidence_context import allowed_source_record_ids, build_evidence_context
+    from agent.schemas import EvidenceReference
+
+    context = build_evidence_context(store, "case_37")
+    allowed = allowed_source_record_ids(context)
+    assert "case_37:question" in allowed
+    assert "case_37" not in allowed
+    valid = CampaignAgent._abstention(context, "No supported allocation.")
+    assert valid.evidence_refs[0].source_id == "case_37:question"
+    valid = valid.model_copy(update={"evidence_refs": [
+        *valid.evidence_refs,
+        EvidenceReference(source_id=context.brief.provenance.record_id, detail="Verified campaign brief"),
+    ]})
+    assert not validate_decision(valid, context)
+
+    other_context = build_evidence_context(store, "case_38")
+    other_case_id = "case_38:question"
+    assert other_case_id in allowed_source_record_ids(other_context)
+    assert other_case_id not in allowed
+    for invalid_id in ("case_37", other_case_id, "invented-evidence-id", "outcome_reports"):
+        invalid = valid.model_copy(update={"evidence_refs": [
+            EvidenceReference(source_id=invalid_id, detail="Untrusted model citation")
+        ]})
+        errors = validate_decision(invalid, context)
+        assert any(f"evidence reference {invalid_id!r} is absent from this case context" in error
+                   for error in errors)
 
 
 def test_canonical_case_is_pinned_in_all_tool_calls(store, tmp_path):

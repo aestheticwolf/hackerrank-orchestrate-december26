@@ -84,6 +84,56 @@ class EvidenceContext:
         return payload
 
 
+def allowed_source_record_ids(context) -> set[str]:
+    """Rebuild the trusted citation allowlist from canonical evidence provenance.
+
+    Real EvidenceContext instances use the exact list emitted in the evidence
+    payload. Lightweight validator fixtures fall back to the same provenance
+    rule without accepting case, ad, scope, category, or table aliases.
+    """
+    payload_builder = getattr(context, "evidence_payload", None)
+    if callable(payload_builder):
+        payload = payload_builder()
+        values = payload.get("allowed_source_record_ids", ())
+        return {value for value in values if isinstance(value, str)}
+
+    request = getattr(context, "request", None)
+    case_id = getattr(context, "case_id", None) or getattr(request, "case_id", None)
+    source_ids = {f"{case_id}:question"} if isinstance(case_id, str) and case_id else set()
+    seen: set[int] = set()
+
+    def collect(value):
+        identity = id(value)
+        if identity in seen:
+            return
+        seen.add(identity)
+        if isinstance(value, dict):
+            provenance = value.get("provenance")
+            record_id = (provenance.get("record_id") if isinstance(provenance, dict)
+                         else getattr(provenance, "record_id", None))
+            if isinstance(record_id, str) and record_id:
+                source_ids.add(record_id)
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, (tuple, list, set)):
+            for child in value:
+                collect(child)
+        elif is_dataclass(value):
+            collect(asdict(value))
+        elif hasattr(value, "model_dump"):
+            collect(value.model_dump(mode="json"))
+        elif hasattr(value, "__dict__"):
+            provenance = getattr(value, "provenance", None)
+            record_id = (provenance.get("record_id") if isinstance(provenance, dict)
+                         else getattr(provenance, "record_id", None))
+            if isinstance(record_id, str) and record_id:
+                source_ids.add(record_id)
+            collect(vars(value))
+
+    collect(context)
+    return source_ids
+
+
 def _json_default(value):
     if is_dataclass(value):
         return asdict(value)
