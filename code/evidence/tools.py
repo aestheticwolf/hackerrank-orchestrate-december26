@@ -8,8 +8,8 @@ from .models import CaseArgs
 from .store import EvidenceStore
 
 
-def build_evidence_tool_registry(store: EvidenceStore) -> ToolRegistry:
-    """Register only fixed, read-only evidence handlers; model arguments are case IDs."""
+def build_evidence_tool_registry(store: EvidenceStore, *, allowed_case_id: str | None = None) -> ToolRegistry:
+    """Register fixed read-only handlers, optionally pinned to one canonical case."""
     registry = ToolRegistry()
     methods = (
         ("get_case_scope", "Retrieve canonical request fields and case scope eligibility.", store.get_case_scope),
@@ -24,6 +24,8 @@ def build_evidence_tool_registry(store: EvidenceStore) -> ToolRegistry:
     )
     for name, description, handler in methods:
         def invoke(args: BaseModel, method=handler):
+            if allowed_case_id is not None and args.case_id != allowed_case_id:
+                raise ValueError(f"Tool is pinned to canonical case {allowed_case_id!r}")
             return method(args.case_id)
         registry.register(RegisteredTool(name=name, description=description,
                                          arguments_model=CaseArgs, handler=invoke))

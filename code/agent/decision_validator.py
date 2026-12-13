@@ -15,6 +15,11 @@ from .hard_constraints import (ConflictingPlacementLimits, MaxActivationBlocks, 
                                parse_hard_constraints, resolve_signed_activation_quotes,
                                resolve_signed_spend_caps)
 from .schemas import CampaignDecision
+from .funding_policy import funding_policy_errors, funding_policy_for
+from .amount_basis import (AdditionalSpendAuthorization, ApprovedSpendCap,
+                           RequestFixedReservation, fixed_allocation_basis,
+                           request_total_basis, resolve_amount_bases,
+                           rollout_amount_conflicts)
 
 
 def _finite_decimal(value, label: str, errors: list[str]) -> Decimal | None:
@@ -82,6 +87,7 @@ def validate_decision(decision: CampaignDecision, context) -> list[str]:
     if decision is None:
         return errors
     req = context.request
+    errors.extend(rollout_amount_conflicts(context, decision.allocations))
     hard_constraints = parse_hard_constraints(req)
     if decision.case_id != req.case_id:
         errors.append(f"case_id {decision.case_id!r} does not match canonical case {req.case_id!r}")
@@ -94,6 +100,10 @@ def validate_decision(decision: CampaignDecision, context) -> list[str]:
     limits: dict[tuple[str, str], list] = {}
     seen: set[tuple[str, str]] = set()
     for constraint in context.ad_constraints:
+        reason = getattr(constraint, "reason", "")
+        if (reason.startswith("Earlier provisional booking quote")
+                or reason.startswith("Provisional clearance before the placement review.")):
+            continue
         limits.setdefault((constraint.scope_id, constraint.ad_id), []).append(constraint)
     for item in decision.allocations:
         key = (item.ad_variant_id, item.scope.scope_id)
@@ -124,18 +134,122 @@ def validate_decision(decision: CampaignDecision, context) -> list[str]:
                 if (confirmed.value is None or confirmed.status != "confirmed"
                         or Decimal(str(confirmed.value)) < hard.minimum):
                     errors.append(f"allocation for {ad_id!r}/{scope_id!r} does not meet explicit minimum of {hard.minimum} confirmed outcomes; source: {hard.source_text}; request: {hard.source_id}")
+        if amount > 0:
+            secondary_result = calculate_secondary_metric(context, ad_id, scope_id)
+            if secondary_result.status == "confirmed" and secondary_result.meets_limit is False:
+                errors.append(f"allocation for {ad_id!r}/{scope_id!r} fails the confirmed secondary limit "
+                              f"{secondary_result.operator} {secondary_result.limit}; sources: "
+                              f"{', '.join(secondary_result.evidence_refs) or 'none'}")
     for scope_id, amount in per_scope.items():
         scope = scopes.get(scope_id)
         if scope is not None and scope.max_spend_usd is not None and amount > scope.max_spend_usd:
             errors.append(f"allocations exceed the case scope cap for {scope_id!r}")
+    # Every funded pair must have exactly one independently checkable metric
+    # bundle. Omitting a row (or supplying one for a different pair) must never
+    # bypass the request-aware funding policy.
+    metric_rows: dict[tuple[str, str], list] = {}
+    for metric in decision.decision_metrics:
+        metric_rows.setdefault((metric.ad_variant_id, metric.scope.scope_id), []).append(metric)
+    refs = {reference.source_id for reference in decision.evidence_refs}
+    request_amount_support = request_total_basis(context, allocations_total)
+    conflicting_request_amounts = [basis for basis in resolve_amount_bases(context)
+                                   if basis.source_db == "marketing_requests.csv"
+                                   and basis.source_table == "marketing_requests"
+                                   and isinstance(basis, RequestFixedReservation)
+                                   and basis.conflict]
+    for (scope_id, ad_id), amount in per_placement.items():
+        if amount <= 0:
+            continue
+        matching_rows = metric_rows.get((ad_id, scope_id), [])
+        if len(matching_rows) == 0:
+            errors.append(f"funded allocation for {ad_id!r}/{scope_id!r} is missing its primary and secondary metric coverage")
+            continue
+        if len(matching_rows) > 1:
+            errors.append(f"funded allocation for {ad_id!r}/{scope_id!r} has duplicated or conflicting metric coverage")
+            continue
+        row = matching_rows[0]
+        if row.primary.name != req.objective:
+            errors.append(f"funded allocation for {ad_id!r}/{scope_id!r} is missing the applicable primary metric {req.objective!r}")
+        if row.secondary.name != req.secondary_metric:
+            errors.append(f"funded allocation for {ad_id!r}/{scope_id!r} is missing the applicable secondary metric {req.secondary_metric!r}")
+        ad = ads.get(ad_id)
+        scope = scopes.get(scope_id)
+        required_placement_refs = {
+            getattr(getattr(ad, "provenance", None), "record_id", None),
+            getattr(getattr(scope, "provenance", None), "record_id", None),
+        } - {None}
+        missing_placement_refs = required_placement_refs - refs
+        if missing_placement_refs:
+            errors.append(f"funded allocation for {ad_id!r}/{scope_id!r} is missing placement evidence references: {', '.join(sorted(missing_placement_refs))}")
+        if req.objective == "cost_per_outcome":
+            primary_policy_metric = calculate_cost_per_outcome(context, ad_id, scope_id)
+        elif req.objective == "max_confirmed_outcomes":
+            primary_policy_metric = calculate_max_confirmed_outcomes(context, ad_id, scope_id)
+        elif req.objective == "net_value":
+            primary_policy_metric = calculate_case_net_value(context, ad_id, scope_id)
+        else:
+            primary_policy_metric = None
+        secondary_policy_metric = calculate_secondary_metric(context, ad_id, scope_id)
+        # A qualifying recommendation needs traceable evidence for the values
+        # used by policy, even when those values are unknown or pending.
+        required_metric_refs = set(getattr(primary_policy_metric, "evidence_refs", ()) or ())
+        required_metric_refs.update(getattr(secondary_policy_metric, "evidence_refs", ()) or ())
+        missing_metric_refs = required_metric_refs - refs
+        if missing_metric_refs:
+            errors.append(f"funded allocation for {ad_id!r}/{scope_id!r} is missing calculated metric evidence references: {', '.join(sorted(missing_metric_refs))}")
+        if amount > 0:
+            # Every funded amount needs exact amount support. Maximums and test
+            # prices remain useful constraints, but cannot turn a model-chosen
+            # rollout allocation into a documented spend amount.
+            bases = fixed_allocation_basis(context, ad_id, scope_id, amount)
+            bases = (*bases, *request_amount_support)
+            if conflicting_request_amounts:
+                errors.append(f"{req.case_id} has conflicting request-specified fixed spending amounts; "
+                              f"clauses: {' | '.join(item.source_text for item in conflicting_request_amounts)}")
+                bases = ()
+            if not bases:
+                qualifier = "qualified " if (primary_policy_metric is not None
+                    and primary_policy_metric.status != "confirmed"
+                    and funding_policy_for(context).primary_can_be_qualified) else ""
+                errors.append(f"{qualifier}funded allocation for {ad_id!r}/{scope_id!r} has no source that supports the proposed spend amount; "
+                              "a spending cap, contribution term, historical spend, or test cost is not an exact rollout amount basis")
+            else:
+                missing_basis_refs = {basis.source_id for basis in bases
+                                      if not (basis.source_id in refs or
+                                              (basis.source_db == "marketing_requests.csv" and req.case_id in refs))}
+                if missing_basis_refs:
+                    errors.append(f"funded allocation for {ad_id!r}/{scope_id!r} is missing amount-basis evidence references: "
+                                  f"{', '.join(sorted(missing_basis_refs))}")
+        errors.extend(funding_policy_errors(context, ad_id, scope_id,
+                                            primary_policy_metric, secondary_policy_metric,
+                                            decision.rationale))
     for (scope_id, ad_id), amount in per_placement.items():
         for limit in limits.get((scope_id, ad_id), []):
-            if limit.max_spend_usd is not None and amount > limit.max_spend_usd:
-                errors.append(f"allocation exceeds the ad/scope limit (USD) for {ad_id!r}/{scope_id!r}")
             if getattr(limit, "remaining_capacity", None) is not None:
                 errors.append(f"cannot verify allocation for {ad_id!r}/{scope_id!r}: remaining_capacity has no documented unit and cannot be compared with USD")
     signed_caps = resolve_signed_spend_caps(context)
     funded_placements = {key: amount for key, amount in per_placement.items() if amount > 0}
+    amount_bases = resolve_amount_bases(context)
+    for (scope_id, ad_id), amount in funded_placements.items():
+        caps = [basis for basis in amount_bases
+                if isinstance(basis, (ApprovedSpendCap, AdditionalSpendAuthorization))
+                and basis.applicable
+                and (basis.ad_id is None or basis.ad_id == ad_id)
+                and (basis.scope_id is None or basis.scope_id == scope_id)]
+        conflicts = [cap for cap in caps if cap.conflict]
+        if conflicts:
+            errors.append(f"{req.case_id} has conflicting applicable spending caps for {ad_id}/{scope_id}; "
+                          f"sources: {', '.join(cap.source_id for cap in conflicts)}")
+        for cap in caps:
+            if cap.amount is not None and amount > cap.amount:
+                errors.append(f"allocation ${amount} exceeds {type(cap).__name__} maximum ${cap.amount} for "
+                              f"{ad_id}/{scope_id}; source {cap.source_id}; {cap.source_text}")
+    for cap in amount_bases:
+        if (isinstance(cap, ApprovedSpendCap) and cap.applicable and cap.ad_id is None
+                and cap.scope_id is None and cap.amount is not None
+                and allocations_total > cap.amount):
+            errors.append(f"aggregate allocations ${allocations_total} exceed request-level spend cap "
+                          f"${cap.amount}; source {cap.source_id}; field {cap.source_field}")
     if (not signed_caps and funded_placements
             and "Use the current signed quote, with the setup and settlement included" in req.question):
         errors.append(f"{req.case_id} cannot verify the required current signed spend clearance because no "
@@ -251,7 +365,8 @@ def validate_decision(decision: CampaignDecision, context) -> list[str]:
         if unallocated != expected_unallocated:
             errors.append(f"unallocated budget must equal budget minus allocations ({expected_unallocated})")
 
-    evidence_ids = {req.case_id, req.campaign_id, context.brief.relative_path, context.brief.provenance.record_id}
+    evidence_ids = {req.case_id, f"{req.case_id}:question", req.campaign_id,
+                    context.brief.relative_path, context.brief.provenance.record_id}
     evidence_dates = {}
     for ad in (*context.campaign_ads, *context.peer_ads):
         evidence_ids.add(ad.ad_id)
@@ -264,7 +379,6 @@ def validate_decision(decision: CampaignDecision, context) -> list[str]:
                 evidence_ids.add(provenance.record_id)
                 evidence_dates[provenance.record_id] = provenance.reported_on or provenance.effective_on
     evidence_ids.update(r.comparison_id for r in context.ab_tests)
-    refs = {reference.source_id for reference in decision.evidence_refs}
     for reference in decision.evidence_refs:
         if reference.source_id not in evidence_ids:
             errors.append(f"evidence reference {reference.source_id!r} is absent from this case context")
@@ -301,7 +415,8 @@ def validate_decision(decision: CampaignDecision, context) -> list[str]:
         secondary_expected = calculate_secondary_metric(context, ad_id, scope_id)
         _metric_check(placement.secondary, secondary_expected, "secondary", errors, refs)
         second = placement.secondary
-        if second.operator != secondary_expected.operator or second.limit != secondary_expected.limit:
+        if (secondary_expected.operator is not None and secondary_expected.limit is not None
+                and (second.operator != secondary_expected.operator or second.limit != secondary_expected.limit)):
             errors.append("secondary operator/limit differs from deterministic request calculation")
         if second.meets_limit != secondary_expected.meets_limit:
             errors.append("secondary meets_limit differs from deterministic evidence calculation")

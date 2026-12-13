@@ -107,6 +107,7 @@ def build_evidence_context(
     case_id: str,
     *,
     request_source: Mapping[str, MarketingRequest] | Callable[[str], MarketingRequest] | None = None,
+    retrieved: Mapping[str, object] | None = None,
 ) -> EvidenceContext:
     """Retrieve each evidence family once, always keyed by the canonical case ID.
 
@@ -115,17 +116,40 @@ def build_evidence_context(
     """
     canonical = store.request(case_id)
     request = _request_from_source(request_source, case_id, canonical)
-    scope = store.get_case_scope(request.case_id)
-    ads = store.get_campaign_ads(request.case_id)
+    if retrieved is None:
+        scope = store.get_case_scope(request.case_id)
+        ads = store.get_campaign_ads(request.case_id)
+        brief = store.get_campaign_brief(request.case_id)
+        constraints = store.get_ad_constraints(request.case_id)
+        delivery = store.get_delivery_evidence(request.case_id)
+        outcomes = store.get_outcome_evidence(request.case_id)
+        secondary = store.get_secondary_metric_evidence(request.case_id)
+        ab_tests = store.get_ab_test_evidence(request.case_id)
+        video_segments = store.get_video_segment_evidence(request.case_id)
+    else:
+        required = {
+            "get_case_scope", "get_campaign_brief", "get_campaign_ads", "get_ad_constraints",
+            "get_delivery_evidence", "get_outcome_evidence", "get_secondary_metric_evidence",
+            "get_ab_test_evidence", "get_video_segment_evidence",
+        }
+        if set(retrieved) != required:
+            raise ValueError("retrieved evidence must contain results from all nine registered evidence tools")
+        scope = retrieved["get_case_scope"]
+        ads = retrieved["get_campaign_ads"]
+        brief = retrieved["get_campaign_brief"]
+        constraints = retrieved["get_ad_constraints"]
+        delivery = retrieved["get_delivery_evidence"]
+        outcomes = retrieved["get_outcome_evidence"]
+        secondary = retrieved["get_secondary_metric_evidence"]
+        ab_tests = retrieved["get_ab_test_evidence"]
+        video_segments = retrieved["get_video_segment_evidence"]
+        if scope.request.case_id != request.case_id or brief.campaign_id != request.campaign_id or ads.campaign_id != request.campaign_id:
+            raise ValueError("retrieved evidence does not match the canonical request")
     return EvidenceContext(
         request=request,
-        brief=store.get_campaign_brief(request.case_id),
+        brief=brief,
         scopes=tuple(scope.scopes),
         campaign_ads=_ads(ads.campaign_ads), peer_ads=_ads(ads.peer_ads),
-        ad_constraints=tuple(store.get_ad_constraints(request.case_id)),
-        delivery=tuple(store.get_delivery_evidence(request.case_id)),
-        outcomes=tuple(store.get_outcome_evidence(request.case_id)),
-        secondary_metrics=tuple(store.get_secondary_metric_evidence(request.case_id)),
-        ab_tests=tuple(store.get_ab_test_evidence(request.case_id)),
-        video_segments=tuple(store.get_video_segment_evidence(request.case_id)),
+        ad_constraints=tuple(constraints), delivery=tuple(delivery), outcomes=tuple(outcomes),
+        secondary_metrics=tuple(secondary), ab_tests=tuple(ab_tests), video_segments=tuple(video_segments),
     )

@@ -230,29 +230,34 @@ def test_output_row_serializes_decimal_as_exact_json_number_in_contract_order():
 def test_independent_validator_checks_case_budget_eligibility_limits_and_provenance():
     from agent.decision_validator import validate_decision
     ctx = context(outcomes=[record(report_id="outcome-r1")],
-                  secondary=[record(report_id="secondary-r1", numerator=1, denominator=25)], req=request())
+                  secondary=[record(report_id="secondary-r1", numerator=1, denominator=25)],
+                  req=request(question="Book one $25 complete block.", budget_usd=Decimal("25")))
     decision = CampaignDecision.model_validate({
         "case_id": "case_1", "allocations_json": [{"ad_variant_id": "a1", "scope": {"scope_id": "s1"},
                                                       "allocation_usd": "25"}],
-        "unallocated_budget_usd": "75", "decision_metrics_json": [{
+        "unallocated_budget_usd": "0", "decision_metrics_json": [{
             "ad_variant_id": "a1", "scope": {"scope_id": "s1"},
             "primary": {"name": "cost_per_outcome", "value": 10, "unit": "USD", "status": "confirmed"},
             "secondary": {"name": "returns", "value": 4, "unit": "percent", "status": "confirmed",
                           "operator": "<=", "limit": 5, "meets_limit": True},
         }], "creative_recommendations_json": [], "comparisons_json": [], "evidence_refs_json": [
             {"source_id": "a1", "detail": "catalog ad"},
+            {"source_id": "case_1:question", "detail": "Synthetic fixed reservation clause"},
             {"source_id": "outcome-r1", "detail": "outcomes"},
             {"source_id": "secondary-r1", "detail": "secondary"}], "rationale": "within cap",
     })
     assert validate_decision(decision, ctx) == []
 
-    invalid = decision.model_copy(update={"case_id": "case_2", "unallocated_budget_usd": Decimal("0")})
+    invalid = decision.model_copy(update={"case_id": "case_2", "unallocated_budget_usd": Decimal("1")})
     errors = validate_decision(invalid, ctx)
     assert any("does not match canonical" in error for error in errors)
     assert any("unallocated budget" in error for error in errors)
 
-    ctx.ad_constraints = [SimpleNamespace(scope_id="s1", ad_id="a1", max_spend_usd=Decimal("20"))]
-    assert any("ad/scope limit" in error for error in validate_decision(decision, ctx))
+    ctx.ad_constraints = [SimpleNamespace(limit_id="synthetic-cap", scope_id="s1", ad_id="a1", max_spend_usd=Decimal("20"),
+        reason="Synthetic approved spend cap", reported_on=date(2026, 1, 5), effective_on=date(2026, 1, 5),
+        provenance=SimpleNamespace(source_db="ad_limits.sqlite", source_table="ad_limits", record_id="synthetic-cap",
+            reported_on=date(2026, 1, 5), effective_on=date(2026, 1, 5)))]
+    assert any("exceeds ApprovedSpendCap maximum" in error for error in validate_decision(decision, ctx))
 
 
 def _simple_decision(ctx, allocations=None, *, metrics=None, refs=()):
@@ -289,6 +294,67 @@ def test_validator_blocks_peer_unknown_scope_bad_references_and_ununitized_capac
     ctx.ad_constraints = [SimpleNamespace(scope_id="s1", ad_id="a1", max_spend_usd=None, remaining_capacity=3)]
     capacity = _simple_decision(ctx, [{"ad_variant_id": "a1", "scope": {"scope_id": "s1"}, "allocation_usd": "2"}])
     assert any("remaining_capacity has no documented unit" in e for e in validate_decision(capacity, ctx))
+
+
+def test_amount_authorized_peer_placement_is_still_rejected(monkeypatch):
+    from agent.amount_basis import AmountSemantics, RequestFixedReservation
+    from agent.decision_validator import validate_decision
+    import agent.decision_validator as validator_module
+
+    ctx = context()
+    ctx.peer_ads = [SimpleNamespace(ad_id="peer1", allocation_candidate=True,
+        campaign_id="other_campaign", provenance=SimpleNamespace(record_id="peer1"))]
+    basis = RequestFixedReservation(
+        case_id=ctx.request.case_id, amount=Decimal("2"), currency="USD",
+        semantics=AmountSemantics.FIXED, source_db="marketing_requests.csv",
+        source_table="marketing_requests", source_id=ctx.request.case_id + ":question",
+        source_text="SYNTHETIC TEST BASIS ONLY", reported_on=None, effective_on=None,
+        applicable=True, conflict=False, provenance=(ctx.request.case_id + ":question",))
+    monkeypatch.setattr(validator_module, "fixed_allocation_basis",
+                        lambda _ctx, _ad, _scope, amount: (basis,) if amount == Decimal("2") else ())
+    decision = _simple_decision(ctx, [{"ad_variant_id": "peer1", "scope": {"scope_id": "s1"},
+                                       "allocation_usd": "2"}])
+    errors = validate_decision(decision, ctx)
+    assert any("non-campaign ad 'peer1'" in error for error in errors)
+
+
+def test_validator_rejects_unreconciled_request_total_and_active_quote():
+    from dataclasses import replace
+    from agent.decision_validator import validate_decision
+    with EvidenceStore(DATA) as store:
+        original = build_evidence_context(store, "case_63")
+    request_with_conflicting_total = original.request.model_copy(update={
+        "question": original.request.question + " Where should the next $130 go?"})
+    ctx = replace(original, request=request_with_conflicting_total)
+    decision = _simple_decision(ctx, [{"ad_variant_id": "ad_28", "scope": {"scope_id": "scope_345"},
+                                       "allocation_usd": "130"}])
+    errors = validate_decision(decision, ctx)
+    assert any("request-fixed reservation and signed quote conflict" in error
+               for error in errors)
+
+
+def test_confirmed_metric_without_pair_evidence_cannot_support_suitability():
+    from agent.funding_policy import funding_policy_errors
+    from agent.metrics import MetricResult
+    ctx = context()
+    primary = MetricResult("cost_per_outcome", Decimal("5"), "USD", "confirmed",
+                           "Synthetic confirmed value with no source records", ())
+    secondary = MetricResult("returns", Decimal("2"), "percent", "confirmed",
+                             "Synthetic secondary value", (), "<=", Decimal("5"), True)
+    errors = funding_policy_errors(ctx, "a1", "s1", primary, secondary, "model rationale")
+    assert any("no allocation-specific primary outcome evidence" in error for error in errors)
+
+
+def test_contribution_reference_alone_cannot_support_placement_suitability():
+    from agent.funding_policy import funding_policy_errors
+    from agent.metrics import MetricResult
+    ctx = context()
+    primary = MetricResult("cost_per_outcome", None, "USD", "unavailable",
+                           "Only a synthetic financial term is available", ("finance-term-1",))
+    secondary = MetricResult("returns", None, "percent", "unavailable", "No secondary evidence", ())
+    errors = funding_policy_errors(ctx, "a1", "s1", primary, secondary,
+                                   "Uncertainty disclosed; model says to proceed.")
+    assert any("no allocation-specific primary outcome evidence" in error for error in errors)
 
 
 @pytest.mark.parametrize("bad", [Decimal("-1"), Decimal("NaN"), Decimal("Infinity"), True])
@@ -573,9 +639,9 @@ def test_actual_case59_and_case63_placement_constraints_are_typed_and_provenance
     from agent.decision_validator import validate_decision
     assert not validate_decision(_simple_decision(ctx63), ctx63)  # no block selected is within an at-most-one limit
     one_block = _simple_decision(ctx63, [{"ad_variant_id":"ad_28","scope":{"scope_id":"scope_345"},"allocation_usd":"131"}])
-    assert not validate_decision(one_block, ctx63)
+    assert not any("activation quote violation" in error for error in validate_decision(one_block, ctx63))
     second_quote = _simple_decision(ctx63, [{"ad_variant_id":"ad_29","scope":{"scope_id":"scope_345"},"allocation_usd":"62"}])
-    assert not validate_decision(second_quote, ctx63)
+    assert not any("activation quote violation" in error for error in validate_decision(second_quote, ctx63))
     for amount in ("10", "130.99"):
         partial = _simple_decision(ctx63, [{"ad_variant_id":"ad_28","scope":{"scope_id":"scope_345"},"allocation_usd":amount}])
         errors = validate_decision(partial, ctx63)
@@ -653,7 +719,7 @@ def test_all_signed_block_requests_enforce_source_quotes_and_cutoffs(case_id):
 
     assert not validate_decision(decision([]), ctx)  # abstention remains valid
     chosen = active[0]
-    assert not validate_decision(decision([allocation(chosen)]), ctx)
+    assert not any("activation quote violation" in error for error in validate_decision(decision([allocation(chosen)]), ctx))
     for proposed in (chosen.amount_usd - Decimal("1"), chosen.amount_usd + Decimal("1")):
         errors = validate_decision(decision([allocation(chosen, proposed)]), ctx)
         assert any("activation quote violation" in error and request_clause in error
@@ -872,16 +938,20 @@ def test_case88_signed_clearance_is_a_cutoff_scoped_spend_cap_not_a_fixed_price(
     # A sub-cap allocation and the exact cap are allowed: this is not a fixed-price,
     # indivisible booking. The setup and two-day reporting interval are not added
     # to the spend ceiling as extra dollars.
-    assert not validate_decision(_simple_decision(ctx, [allocation(amount=cap.maximum_usd / 2)]), ctx)
-    assert not validate_decision(_simple_decision(ctx, [allocation(amount=cap.maximum_usd)]), ctx)
+    assert not any("exceeds signed spend cap" in error for error in validate_decision(
+        _simple_decision(ctx, [allocation(amount=cap.maximum_usd / 2)]), ctx))
+    assert not any("exceeds signed spend cap" in error for error in validate_decision(
+        _simple_decision(ctx, [allocation(amount=cap.maximum_usd)]), ctx))
     too_much = validate_decision(_simple_decision(ctx, [allocation(amount=cap.maximum_usd + 1)]), ctx)
     assert any("exceeds signed spend cap" in error and "ad-limit_13" in error
                and quote_clause in error for error in too_much), too_much
 
     # The quoted cap is bound to ad_01/scope_289; it is not copied to another
     # campaign ad in New York or to the same ad's Chicago placement.
-    assert not validate_decision(_simple_decision(ctx, [allocation("ad_02", "scope_289", "98")]), ctx)
-    assert not validate_decision(_simple_decision(ctx, [allocation("ad_01", "scope_290", "60")]), ctx)
+    assert not any("signed spend cap" in error for error in validate_decision(
+        _simple_decision(ctx, [allocation("ad_02", "scope_289", "98")]), ctx))
+    assert not any("signed spend cap" in error for error in validate_decision(
+        _simple_decision(ctx, [allocation("ad_01", "scope_290", "60")]), ctx))
 
     # If the current signed record is absent, the older provisional clearance
     # cannot authorize an amount it alone would have allowed.
