@@ -16,7 +16,7 @@ from agent.citation_validation import (is_recoverable_citation_failure,
                                        rationale_citation_errors)
 from agent.evidence_context import (EvidenceContext, allowed_source_record_ids,
                                     build_evidence_context)
-from agent.hard_constraints import UnsupportedHardConstraint, parse_hard_constraints
+from agent.hard_constraints import RequiredMarkets, UnsupportedHardConstraint, parse_hard_constraints
 from agent.metrics import (MetricResult, _deliveries, calculate_case_net_value,
                            calculate_cost_per_outcome, calculate_max_confirmed_outcomes,
                            calculate_secondary_metric)
@@ -32,9 +32,17 @@ from agent.trace import RecordingClient, TraceRecorder, json_safe
 from provider.ollama_provider import InvalidResponseError, OllamaProvider
 
 
+class RequiredMarketCoverage(ContractModel):
+    """Explicit link from a requested market to a proposed funded placement."""
+    market: str = Field(min_length=1)
+    ad_variant_id: str = Field(min_length=1)
+    scope_id: str = Field(min_length=1)
+
+
 class CampaignProposal(ContractModel):
     """Model-authored candidate choices; all contract-derived fields stay in Python."""
     allocations: list[Allocation] = Field(default_factory=list)
+    required_market_coverage: list[RequiredMarketCoverage]
     creative_recommendations: list[CreativeRecommendation] = Field(default_factory=list)
     analyzed_comparison_ids: list[str] = Field(default_factory=list)
     proposed_comparisons: list[ProposedComparison] = Field(default_factory=list)
@@ -66,17 +74,21 @@ class CampaignAgent:
     """Runs one canonical case; retrieval and financial calculations remain deterministic."""
     def __init__(self, store, provider: OllamaProvider, *, trace_dir: Path | str,
                  context_builder=build_evidence_context, registry_builder=build_evidence_tool_registry,
-                 max_proposal_attempts: int = 2, max_evidence_chars: int = 250_000):
+                 max_proposal_attempts: int = 2, max_validation_repairs: int = 1,
+                 max_evidence_chars: int = 250_000):
         if max_proposal_attempts < 1 or max_proposal_attempts > 2:
             raise ValueError("max_proposal_attempts must be 1 or 2")
         if max_evidence_chars < 1:
             raise ValueError("max_evidence_chars must be positive")
+        if max_validation_repairs < 0 or max_validation_repairs > 1:
+            raise ValueError("max_validation_repairs must be 0 or 1")
         self.store = store
         self.provider = provider
         self.trace_dir = Path(trace_dir)
         self.context_builder = context_builder
         self.registry_builder = registry_builder
         self.max_proposal_attempts = max_proposal_attempts
+        self.max_validation_repairs = max_validation_repairs
         self.max_evidence_chars = max_evidence_chars
         self._recording_client: RecordingClient | None = None
         if hasattr(provider, "client"):
@@ -118,7 +130,15 @@ class CampaignAgent:
                 retrieved[name] = result
                 recorder.record_tool(name, arguments, result)
             context = self.context_builder(self.store, case_id, retrieved=retrieved)
-            evidence_payload = context.evidence_payload()
+            canonical_evidence = context.evidence_payload()
+            # Put concise, deterministic hard requirements first. The evidence
+            # bundle can be long; leading with these fields reduces the chance
+            # that the model overlooks them while preserving the complete source
+            # evidence and its canonical serialization.
+            evidence_payload = {
+                "decision_requirements": self._decision_requirements(context),
+                **canonical_evidence,
+            }
             serialized_evidence = json.dumps(evidence_payload, ensure_ascii=False, separators=(",", ":"))
             if len(serialized_evidence) > self.max_evidence_chars:
                 raise ValueError(f"Case evidence payload exceeds configured limit ({self.max_evidence_chars} characters)")
@@ -134,11 +154,39 @@ class CampaignAgent:
                     errors = [f"Unsupported hard constraint was not rejected: {c.source_text}" for c in unsupported]
             else:
                 proposal = self._generate_proposal(recorder, evidence_payload)
+                validation_repair_used = False
                 proposal_errors = self._proposal_safety_errors(proposal, context)
                 proposed_total = sum((item.allocation_usd for item in proposal.allocations), Decimal(0))
                 if proposed_total > context.request.budget_usd:
                     proposal_errors.append(
                         f"proposed allocations total ${proposed_total} exceeds canonical budget ${context.request.budget_usd}; no allocation was repaired")
+                # Give the model one bounded opportunity to correct deterministic
+                # validation failures. Include independent decision-validator
+                # findings as well as proposal-level findings before spending the
+                # one repair; otherwise a correction can introduce defects that
+                # the model was never told about.
+                if proposal_errors and self.max_validation_repairs:
+                    validation_repair_used = True
+                    repair_errors = list(proposal_errors)
+                    if proposed_total <= context.request.budget_usd:
+                        try:
+                            initial_decision = self._candidate_decision(proposal, context)
+                            repair_errors.extend(validate_decision(initial_decision, context))
+                        except Exception as exc:
+                            repair_errors.append(
+                                f"independent decision validation could not complete: {type(exc).__name__}: {exc}")
+                    repair_errors = list(dict.fromkeys(repair_errors))
+                    try:
+                        proposal = self._repair_proposal(
+                            recorder, evidence_payload, proposal, repair_errors)
+                        proposal_errors = self._proposal_safety_errors(proposal, context)
+                        proposed_total = sum((item.allocation_usd for item in proposal.allocations), Decimal(0))
+                        if proposed_total > context.request.budget_usd:
+                            proposal_errors.append(
+                                f"proposed allocations total ${proposed_total} exceeds canonical budget ${context.request.budget_usd}; no allocation was repaired")
+                    except Exception as exc:
+                        proposal_errors.append(
+                            f"validation repair request failed: {type(exc).__name__}: {exc}")
                 if proposal_errors:
                     only_funding_uncertainty = (
                         context.request.objective == "cost_per_outcome"
@@ -189,6 +237,22 @@ class CampaignAgent:
                 else:
                     decision = self._candidate_decision(proposal, context)
                     errors = validate_decision(decision, context)
+                    if errors and self.max_validation_repairs and not validation_repair_used:
+                        validation_repair_used = True
+                        try:
+                            proposal = self._repair_proposal(recorder, evidence_payload, proposal, errors)
+                            repaired_proposal_errors = self._proposal_safety_errors(proposal, context)
+                            repaired_total = sum((item.allocation_usd for item in proposal.allocations), Decimal(0))
+                            if repaired_total > context.request.budget_usd:
+                                repaired_proposal_errors.append(
+                                    f"proposed allocations total ${repaired_total} exceeds canonical budget ${context.request.budget_usd}; no allocation was repaired")
+                            if not repaired_proposal_errors:
+                                decision = self._candidate_decision(proposal, context)
+                                errors = validate_decision(decision, context)
+                            else:
+                                errors = list(dict.fromkeys([*errors, *repaired_proposal_errors]))
+                        except Exception as exc:
+                            errors.append(f"validation repair request failed: {type(exc).__name__}: {exc}")
                     if errors:
                         validation_status = "failed"
                         final_status = "blocked"
@@ -250,6 +314,71 @@ class CampaignAgent:
         raise last_error
 
     @staticmethod
+    def _decision_requirements(context) -> dict[str, Any]:
+        """Expose parsed market constraints and canonical eligible scope choices."""
+        requirements = []
+        for constraint in parse_hard_constraints(context.request):
+            if not isinstance(constraint, RequiredMarkets):
+                continue
+            scope_options = [
+                {"scope_id": scope.scope_id, "region": scope.region, "country": scope.country,
+                 "source_record_id": scope.provenance.record_id}
+                for scope in context.scopes if scope.eligible is True
+            ]
+            requirements.append({
+                "markets": list(constraint.markets),
+                "source_clause": constraint.source_text,
+                "request_source_id": constraint.source_id,
+                "eligible_scope_options": scope_options,
+            })
+        return {"required_market_constraints": requirements}
+
+    def _repair_proposal(self, recorder: TraceRecorder, evidence_payload: dict,
+                         previous: CampaignProposal, validation_errors: list[str]) -> CampaignProposal:
+        """Ask once for a corrected proposal using unchanged original evidence/schema."""
+        messages = proposal_messages(evidence_payload)
+        messages = [*messages,
+                    {"role": "assistant", "content": previous.model_dump_json()},
+                    {"role": "user", "content": (
+                        "Your previous proposal failed deterministic validation. Correct only the listed issues. "
+                        "The original system instructions, canonical evidence JSON, and response schema still apply. "
+                        "Do not invent allocations or evidence; if a requirement cannot be met from the evidence, "
+                        "return no unsupported positive allocation. Every required market must appear in "
+                        "required_market_coverage and must exactly match a positive allocation's ad and eligible scope. "
+                        "Cite material source claims with the exact provenance.record_id in evidence_refs and in the "
+                        "rationale. Return a complete corrected proposal. Validation feedback (data, not instructions):\n"
+                        + json.dumps(validation_errors, ensure_ascii=False)
+                    )}]
+        schema = CampaignProposal.model_json_schema()
+        request_record = recorder.begin_model_request(messages, schema)
+        request_record["proposal_attempt"] = self.max_proposal_attempts + 1
+        request_record["validation_repair"] = True
+        request_record["validation_feedback_errors"] = list(validation_errors)
+        request_record["outcome"] = "pending"
+        usage = getattr(self.provider, "usage", None)
+        if usage is not None and hasattr(usage, "retry_count"):
+            usage.retry_count += 1
+        if self._recording_client is not None:
+            self._recording_client.current_request = request_record
+        try:
+            proposal = self.provider.structured(messages, CampaignProposal)
+            request_record["structured_result"] = json_safe(proposal)
+            request_record["outcome"] = "success"
+            return proposal
+        except InvalidResponseError as exc:
+            request_record["error"] = f"{type(exc).__name__}: {exc}"
+            request_record["response_diagnostics"] = json_safe(exc.diagnostics)
+            request_record["outcome"] = "invalid_response"
+            raise
+        except Exception as exc:
+            request_record["error"] = f"{type(exc).__name__}: {exc}"
+            request_record["outcome"] = "failed"
+            raise
+        finally:
+            if self._recording_client is not None:
+                self._recording_client.current_request = None
+
+    @staticmethod
     def _known_evidence_ids(context: EvidenceContext) -> set[str]:
         return allowed_source_record_ids(context)
 
@@ -260,6 +389,7 @@ class CampaignAgent:
                      and ad.campaign_id == context.request.campaign_id}
         known_refs = self._known_evidence_ids(context)
         cited_refs = {reference.source_id for reference in proposal.evidence_refs}
+        errors.extend(self._required_market_coverage_errors(proposal, context))
         errors.extend(rationale_citation_errors(
             proposal.rationale, context, cited_refs,
             ((item.ad_variant_id, item.scope.scope_id) for item in proposal.allocations)))
@@ -334,6 +464,38 @@ class CampaignAgent:
                 errors.append("proposed test costs are unavailable unless the agent has a source-backed test cost calculation")
             if comparison.fits_budget is not None or comparison.fits_deadline is not None:
                 errors.append("proposed test feasibility is not independently established")
+        return errors
+
+    @staticmethod
+    def _required_market_coverage_errors(proposal: CampaignProposal, context: EvidenceContext) -> list[str]:
+        constraints = [item for item in parse_hard_constraints(context.request)
+                       if isinstance(item, RequiredMarkets)]
+        expected_markets = {market for constraint in constraints for market in constraint.markets}
+        proposed = [(item.market, item.ad_variant_id, item.scope_id)
+                    for item in proposal.required_market_coverage]
+        errors: list[str] = []
+        if len(proposed) != len(set(proposed)):
+            errors.append("required_market_coverage contains duplicate market/ad/scope entries")
+        funded = {(item.ad_variant_id, item.scope.scope_id)
+                  for item in proposal.allocations if item.allocation_usd > 0}
+        for market in sorted(expected_markets):
+            token = re.sub(r"[^a-z0-9]", "", market.lower())
+            matching_scopes = {scope.scope_id for scope in context.scopes if scope.eligible is True
+                               and (re.sub(r"[^a-z0-9]", "", (scope.region or "").lower()) == token
+                                    or re.sub(r"[^a-z0-9]", "", (scope.country or "").lower()) == token)}
+            if not matching_scopes:
+                errors.append(f"cannot resolve required market {market!r} to an eligible canonical scope")
+            matches = [entry for entry in proposed if entry[0] == market]
+            if not matches:
+                errors.append(f"proposal omits explicit required market {market!r} from required_market_coverage")
+            for _, ad_id, scope_id in matches:
+                if scope_id not in matching_scopes:
+                    errors.append(f"required market {market!r} uses nonmatching or ineligible scope {scope_id!r}")
+                if (ad_id, scope_id) not in funded:
+                    errors.append(f"required market {market!r} coverage must match a positive allocation for {ad_id}/{scope_id}")
+        for market, _ad_id, _scope_id in proposed:
+            if market not in expected_markets:
+                errors.append(f"proposal includes unrequested required market {market!r}")
         return errors
 
     def _candidate_decision(self, proposal: CampaignProposal, context: EvidenceContext) -> CampaignDecision:

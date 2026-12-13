@@ -331,7 +331,8 @@ def test_batch_runner_publishes_deterministic_abstention_for_invalid_model_citat
 
     _temp_dataset, requests = write_inputs(tmp_path / "inputs", ["case_37"])
     bad_citation = json.dumps({
-        "allocations": [], "creative_recommendations": [], "analyzed_comparison_ids": [],
+        "allocations": [], "required_market_coverage": [],
+        "creative_recommendations": [], "analyzed_comparison_ids": [],
         "proposed_comparisons": [],
         "evidence_refs": [{"source_id": "case_37", "detail": "Canonical request"}],
         "rationale": "Preserve the budget because evidence is insufficient.",

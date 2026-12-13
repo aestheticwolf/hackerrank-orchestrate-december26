@@ -2,6 +2,8 @@
 
 Use this guide for the December submission filenames and archive contents. Prepare these three files at the repository root and keep them out of version control.
 
+> **Checkout status:** the current source run has 482 publishable cases; the isolated recovery has 4 publishable cases and 14 unpublishable cases after its single retry. No merge was performed. The existing root `output.csv` remains an older baseline, not the final model-based output. Do not upload it as a complete submission. A final output is eligible only after every canonical case has one publishable validated row and the recovery runner completes its independent merge validation.
+
 | Upload | What it contains |
 | --- | --- |
 | `code.zip` | The runnable solution, dependencies, prompts, evaluation report, and reproduction instructions |

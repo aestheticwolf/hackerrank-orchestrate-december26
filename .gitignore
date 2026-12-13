@@ -29,3 +29,11 @@ dist/
 ollama_models/
 model_cache/
 agent_traces/
+
+# Generated submission artifacts
+/output.csv
+/code.zip
+/chat_transcript.zip
+/agent-trace.zip
+/agent-trace/
+/submission-stage/

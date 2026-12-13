@@ -1,137 +1,187 @@
-# HackerRank Orchestrate - December 2026
+# HackerRank Orchestrate: Are the Campaigns Working?
 
-## Are the Campaigns Working?
+This repository contains a Python campaign decision agent for the December 2026 HackerRank Orchestrate challenge. For each scored request, the agent combines the client objective, eligible campaign placements, historical evidence available by the request cutoff, budget, and secondary-metric limits. It favors evidence-backed decisions and fails closed when a hard requirement cannot be verified.
 
-Build an agent that tells a marketing agency where to spend its clients’ remaining campaign budgets.
+> **Current submission status (2026-12-13): incomplete.** The preserved source run has 482 publishable rows. A fresh recovery and its one permitted failed-case retry produced 4 publishable rows; 14 cases remain unpublishable. No merge was performed. The root `output.csv` is the pre-existing baseline artifact and was not regenerated. Do not upload it or describe this checkout as a complete 500-case submission.
 
-Across 30 client campaigns, decide which ads to fund, where to run them, and how much to spend. Use each client’s goal, the metric they need to protect, and the evidence available at the decision date.
+## Architecture
 
-Inspect the copy, image, or video when it could change your recommendation. Use completed A/B comparisons to explain what the evidence supports, or propose a future test when the client needs more evidence.
+The sequential execution path is:
 
-Read [`problem_statement.md`](./problem_statement.md) for the complete challenge contract.
+1. `EvidenceStore` reads the canonical request CSV and opens the supplied SQLite databases read-only.
+2. Case-pinned evidence tools retrieve scopes, campaign brief and ads, applicable ad limits, delivery, outcome and secondary reports, A/B comparisons, and video-segment metrics.
+3. `CampaignAgent` sends the case evidence to Ollama using a structured Pydantic proposal schema. It keeps source evidence separate from trusted instructions and makes at most one bounded validation-feedback correction.
+4. Deterministic code calculates metrics, budget conservation, status mapping, spending authorization, hard constraints, and citation checks. `DecisionValidator` independently validates each resulting decision.
+5. `BatchRunner` processes one canonical request at a time, records per-case provider usage and traces, checkpoints completed work, and publishes only a complete independently validated CSV through atomic replacement.
+6. `RecoveryRunner` validates an incomplete source run, prepares only its unpublishable canonical cases in a separate state/trace directory, and merges only after the recovered set and the complete 500-row candidate pass validation.
 
----
+The baseline `code/main.py` remains separate from the Ollama campaign agent. Use the batch module below for model-backed execution.
 
-## Quick Start
+Completed A/B comparisons are retrieved with their source delivery and report records. The decision layer uses only comparisons available by the request cutoff and keeps observed comparison results distinct from unsettled outcome and secondary reports. It does not infer future performance from an incomplete test.
 
-Clone the repository and open it at the root.
+## Technology and prerequisites
 
-```bash
-git clone https://github.com/interviewstreet/hackerrank-orchestrate-december26.git
-cd hackerrank-orchestrate-december26
+- Windows PowerShell, Python 3.11, and Git.
+- Ollama with the local `qwen3.5:4b` model. The tested installation was Ollama 0.40.22 and Python SDK 0.6.5.
+- The supplied `dataset/` directory, including the 500-row `marketing_requests.csv`, 37 sample requests, campaign briefs, media, and eight SQLite databases.
+- NVIDIA GPU is optional; inference can also run on CPU, with lower throughput.
+
+The dataset and SQLite files are inputs. The evidence store opens databases read-only; do not edit the supplied files.
+
+## Windows setup
+
+From the repository root:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r code\requirements.txt
+Copy-Item .env.example .env
 ```
 
-Start your AI coding tool from the repository root. Follow the per-turn logging format in [`AGENTS.md`](./AGENTS.md).
+Install Ollama from its official Windows installer, then install the model and check the local service:
 
-Build your agent and evaluator in `code/`. Use the Python starter files or another language, and document your setup and run commands in your solution README.
-
-- Read the supplied files in `dataset/` and use the sample requests and worked plans to check your implementation.
-- Generate one campaign plan for each request in `dataset/marketing_requests.csv`. Write the generated file to `output.csv` in the repository root.
-- Run your evaluator on the agent traces for the scored requests and include the results in `code.zip`.
-
-After implementing the Python starter, run it with the command below.
-
-```bash
-python3 code/main.py
+```powershell
+ollama pull qwen3.5:4b
+ollama list
+Invoke-RestMethod http://127.0.0.1:11434/api/tags
 ```
 
-The blank template at [`dataset/output.csv`](./dataset/output.csv) shows the required header. Submit the `output.csv` generated at the repository root.
+Edit the ignored local `.env` only if overrides are needed. Never include `.env` or credentials in an archive. The checked-in `.env.example` records the tested local settings:
 
----
+```text
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=qwen3.5:4b
+OLLAMA_TIMEOUT_SECONDS=120
+OLLAMA_MAX_RETRIES=2
+OLLAMA_RETRY_DELAY_SECONDS=0.5
+OLLAMA_TEMPERATURE=0.2
+OLLAMA_NUM_CTX=12288
+OLLAMA_NUM_PREDICT=2048
+OLLAMA_THINK=false
+OLLAMA_MAX_TOOL_ROUNDS=4
+```
 
-## Dataset
+The provider validates environment settings and preserves unavailable usage values as null. Local inference cost is null; it is not estimated as a cloud charge.
 
-The supplied performance figures are synthetic. Each request is a separate client decision from the campaign archive. Use `case_id` to find the evidence for that request and `campaign_id` to find the shared brief.
+## Tests and preflight
 
-| File or folder | Contents |
-| --- | --- |
-| [`marketing_requests.csv`](./dataset/marketing_requests.csv) | 500 scored requests with decision dates, budgets, and metric rules |
-| [`sample_marketing_requests.csv`](./dataset/sample_marketing_requests.csv) | 37 sample requests |
-| [`sample_output.csv`](./dataset/sample_output.csv) | 37 worked plans matched to the sample requests by `case_id` |
-| [`campaign_briefs/`](./dataset/campaign_briefs/) | Goals, target audiences, success criteria, budgets, and deadlines for 30 campaigns |
-| [`ads.sqlite`](./dataset/ads.sqlite) | Client and competitor ad copy, call-to-action labels, and media paths |
-| [`media/`](./dataset/media/) | Creative assets referenced in the ad catalog |
-| [`case_scopes.sqlite`](./dataset/case_scopes.sqlite) | Markets, audiences, placements, eligibility, and scope caps |
-| [`delivery_report.sqlite`](./dataset/delivery_report.sqlite) | Ads that ran, delivery dates, impressions, engagement, and spend |
-| [`outcome_reports.sqlite`](./dataset/outcome_reports.sqlite) | Funnel counts and qualifying outcomes by reporting date |
-| [`secondary_reports.sqlite`](./dataset/secondary_reports.sqlite) | Secondary metric counts, denominators, and observation windows |
-| [`ad_limits.sqlite`](./dataset/ad_limits.sqlite) | Ad-specific spending and fulfillment limits |
-| [`ab_tests.sqlite`](./dataset/ab_tests.sqlite) | Completed A/B comparisons and the deliveries assigned to each arm |
-| [`video_segment_metrics.sqlite`](./dataset/video_segment_metrics.sqlite) | Playback and CTA engagement by timestamp range for selected videos |
-| [`output.csv`](./dataset/output.csv) | Blank submission template |
+Mocked tests make no network calls:
 
-See the [problem statement](problem_statement.md#input) for how to use the request fields and reporting cutoff.
+```powershell
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m pytest -q
+git diff --check
+```
 
----
+Run canonical preflight without inference:
 
-## Output
+```powershell
+.\.venv\Scripts\python.exe -m code.agent.batch_runner --preflight
+```
 
-Write `output.csv` with these columns in this exact order.
+Preflight verifies the canonical request inventory and output-contract header. It does not call Ollama or write `output.csv`.
+
+## Batch execution
+
+Use fresh state and trace directories for a new run. The runner requires exactly 500 unique scored request IDs in canonical order; it does not read `sample_marketing_requests.csv` as scored input.
+
+```powershell
+.\.venv\Scripts\python.exe -m code.agent.batch_runner --run `
+  --output output.csv `
+  --trace-dir agent_traces\full-run-traces `
+  --state-dir agent_traces\full-run-state
+```
+
+Resume the same compatible run after interruption:
+
+```powershell
+.\.venv\Scripts\python.exe -m code.agent.batch_runner --resume `
+  --output output.csv `
+  --trace-dir agent_traces\full-run-traces `
+  --state-dir agent_traces\full-run-state
+```
+
+Retry failed or unpublishable cases only when explicitly intended:
+
+```powershell
+.\.venv\Scripts\python.exe -m code.agent.batch_runner --resume --retry-failed `
+  --output output.csv `
+  --trace-dir agent_traces\full-run-traces `
+  --state-dir agent_traces\full-run-state
+```
+
+The runner uses OS-level exclusive locks for shared state and output destinations. It does not convert inference failures, truncated output, or invalid decisions into successful abstentions. A failed run remains incomplete and does not publish a final CSV.
+
+## Targeted recovery and merge
+
+Recovery uses a separate directory and never rewrites the source checkpoint, source traces, or original 482 rows. Set the environment to the compatible source configuration before running; only `num_predict` may be increased during recovery.
+
+```powershell
+$env:OLLAMA_BASE_URL = 'http://127.0.0.1:11434'
+$env:OLLAMA_NUM_CTX = '12288'
+$env:OLLAMA_NUM_PREDICT = '2048'
+$recovery = 'agent_traces\recovery-20261213'
+
+.\.venv\Scripts\python.exe -m code.agent.recovery_runner --prepare `
+  --source-state-dir agent_traces\final-gpu-state-20261213 `
+  --source-trace-dir agent_traces\final-gpu-traces-20261213 `
+  --recovery-dir $recovery --num-predict 2048
+
+.\.venv\Scripts\python.exe -m code.agent.recovery_runner --run `
+  --source-state-dir agent_traces\final-gpu-state-20261213 `
+  --source-trace-dir agent_traces\final-gpu-traces-20261213 `
+  --recovery-dir $recovery --num-predict 2048
+```
+
+If that recovery is incomplete, the supported bounded retry is:
+
+```powershell
+.\.venv\Scripts\python.exe -m code.agent.recovery_runner --resume --retry-failed `
+  --source-state-dir agent_traces\final-gpu-state-20261213 `
+  --source-trace-dir agent_traces\final-gpu-traces-20261213 `
+  --recovery-dir $recovery --num-predict 2048
+```
+
+Merge only when every targeted case is publishable. The merge runner checks source and recovery fingerprints, trace checksums, row checksums, canonical 500-case coverage and order, JSON cells, budget conservation, evidence references, and independent decision validation. It validates a candidate before atomically replacing the requested output:
+
+```powershell
+.\.venv\Scripts\python.exe -m code.agent.recovery_runner --merge `
+  --source-state-dir agent_traces\final-gpu-state-20261213 `
+  --source-trace-dir agent_traces\final-gpu-traces-20261213 `
+  --recovery-dir $recovery --output output.csv --num-predict 2048
+```
+
+Do not invoke merge when any case remains unpublishable. For a completed normal batch, independently re-read its published CSV with its matching state and trace directories:
+
+```powershell
+.\.venv\Scripts\python.exe -m code.agent.batch_runner --validate-output `
+  --output output.csv `
+  --trace-dir agent_traces\full-run-traces `
+  --state-dir agent_traces\full-run-state
+```
+
+## Output contract
+
+The exact header is:
 
 ```text
 case_id,allocations_json,unallocated_budget_usd,decision_metrics_json,creative_recommendations_json,comparisons_json,evidence_refs_json,rationale
 ```
 
-Include exactly 500 data rows, one per scored `case_id`. Each plan gives the recommended ad variants, scopes, and amounts, plus the unallocated budget, supporting metrics and citations, and a brief rationale. Include a creative recommendation or A/B comparison where the request calls for one.
+There is one row for each of the 500 scored request IDs in canonical input order. Each of the five `*_json` columns is a valid JSON array (use `[]` when empty). Allocations identify the campaign ad, eligible scope, and USD amount. Decision metrics carry primary/secondary values and honest statuses; unknown or pending evidence is never made confirmed. Evidence references use canonical source record IDs. Unallocated budget must equal request budget minus allocations. See [dataset/output_json.md](dataset/output_json.md) for the field guide and [problem_statement.md](problem_statement.md) for the challenge contract.
 
-Each `_json` column holds a JSON array of objects. Use `[]` for an empty array, `null` for a pending or undefined value, and `0` for a measured zero. Use the [JSON field guide](./dataset/output_json.md) as references.
+## Run artifacts and limitations
 
----
+- Per-run checkpoint, metadata, row spool, publication state, and checksums: the selected `--state-dir`.
+- Per-attempt JSON traces: the selected `--trace-dir`.
+- Recovery manifest, isolated state, traces, and recovered rows: the selected recovery directory.
+- Development transcript: append-only root `log.txt`; it and generated submission archives are excluded from Git.
+- Structural evaluator: `code/evaluation/main.py` writes reports under `code/evaluation/`. It checks structure only and does not establish semantic correctness.
 
-## Evaluation
+The agent does not visually inspect media. Unsupported hard constraints fail closed. Natural-language rationales are checked for source citations but not proven semantically by code. Model generation is nondeterministic, and an evidence-supported positive allocation may be unavailable even when a request asks for funding. Current recovery status is incomplete as stated at the top of this README; the preserved baseline `output.csv` is not the merged result.
 
-Scoring considers whether each plan uses eligible ads and placements, reconciles to the request budget, and supports the client’s objective and secondary limit. It also considers whether the metrics, creative recommendations, comparison findings or test proposals, citations, and rationale follow from the evidence available by `as_of`.
+## Submission
 
-Build and run an evaluator on your agent’s full scored run. Check how the agent retrieved evidence, reasoned about the available results, and reached its final decision. Include the following files in `code.zip`.
-
-```text
-evaluation/evaluation.md
-evaluation/usage_report.md
-```
----
-
-## Chat Transcript
-
-Keep an append-only `log.txt` beside `AGENTS.md`. Each turn should include `User Prompt`, `Agent Response Summary`, `Actions`, and `Context`. Mark any summaries, omissions, and redactions. Follow the [development transcript format](./AGENTS.md#development-transcript).
-
-Export the coding-agent sessions you used to build the solution into `agent-trace.zip`. Put it alongside `log.txt` at the root of `chat_transcript.zip`. Follow the [trace export instructions](./agent_trace_instructions.md).
-
-```text
-chat_transcript.zip
-├── log.txt
-└── agent-trace.zip
-```
-
----
-
-## Packaging and Submission
-
-| Item | Description |
-| --- | --- |
-| `code.zip` | Runnable agent, evaluator, and tools, plus prompts, dependencies, configuration templates, a solution README, scored agent traces, and both evaluation reports |
-| `output.csv` | Generated campaign plans for the 500 scored requests |
-| `chat_transcript.zip` | Development log and exported coding-agent session traces |
-
-Include setup instructions and commands to reproduce `output.csv` and the evaluator results in your solution README. Explain how your agent uses comparisons, how your evaluator reviews decisions, and any nondeterminism that affects reproducibility.
-
-From the repository root, archive the contents of `code/` so the reports land at `evaluation/evaluation.md` and `evaluation/usage_report.md` inside the ZIP. Follow the [Code ZIP instructions](SUBMISSION.md#code-zip) to exclude local files, and move any earlier `code.zip` aside before packaging.
-
-**macOS and Linux**
-
-```bash
-(cd code && zip -r ../code.zip . -x '__pycache__/*' '*/__pycache__/*' '.venv/*' '*/.venv/*' 'node_modules/*' '*/node_modules/*')
-```
-
-**Windows PowerShell**
-
-```powershell
-Compress-Archive -Path .\code\* -DestinationPath .\code.zip
-```
-
-### Submit with Orchestrate MCP
-
-1. Open the [December challenge](https://www.hackerrank.com/contests/hackerrank-orchestrate-december26/challenges/are-the-campaigns-working), click **Setup MCP**, and follow the instructions for your coding assistant. If prompted, sign in with the HackerRank account you registered with and authorize the connection.
-2. Open this repository in your assistant. When your solution is ready, ask **“Help me prepare my December Orchestrate submission.”** Your assistant can check the live requirements and help prepare `code.zip`, `output.csv`, and `chat_transcript.zip` using [SUBMISSION.md](SUBMISSION.md).
-3. Review the files, then ask **“Upload my prepared files and ask me before final submission.”** Check the file list and any warnings before confirming. After final submission, complete the AI interview before its deadline.
-
-You can also upload directly on the challenge page. See [Step 3 · Submit your work](https://help.hackerrank.com/articles/3728112689-hackerrank-orchestrate?lang=en#step-3-submit-your-work) for both options.
+Read [SUBMISSION.md](SUBMISSION.md) for the required `code.zip`, `output.csv`, and `chat_transcript.zip` formats and [agent_trace_instructions.md](agent_trace_instructions.md) for exporting coding sessions. Do not upload the current baseline output as a completed submission.
