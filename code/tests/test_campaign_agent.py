@@ -72,6 +72,8 @@ def test_agent_retrieves_all_nine_tools_and_keeps_prompts_separate(store, tmp_pa
     agent, client, _ = make_agent(store, tmp_path, [proposal_json()])
     result = agent.run("case_36")
     assert result.status == "abstained"
+    assert result.validation_status == "passed"
+    assert result.trace["validation_status"] == result.validation_status
     assert len(result.trace["tool_activity"]) == 9
     assert {event["tool"] for event in result.trace["tool_activity"]} == {
         "get_case_scope", "get_campaign_brief", "get_campaign_ads", "get_ad_constraints",
@@ -210,12 +212,15 @@ def test_unsupported_hard_constraints_block_before_model_generation(store, tmp_p
     assert "cannot validate explicit question constraint safely" in " ".join(result.validation_errors)
     assert client.calls == []
     assert result.trace["validation_status"] == "blocked"
+    assert result.validation_status == "blocked"
 
 
 def test_invalid_structured_responses_get_one_bounded_repair_attempt(store, tmp_path):
     agent, client, provider = make_agent(store, tmp_path, ["{bad", "{bad"], max_proposal_attempts=2)
     result = agent.run("case_36")
     assert result.status == "failed"
+    assert result.validation_status == "not_run"
+    assert result.trace["validation_status"] == result.validation_status
     assert len(client.calls) == 2
     assert provider.usage.request_count == 2
     assert provider.usage.retry_count == 1
@@ -423,6 +428,7 @@ def test_synthetic_end_to_end_funded_decision_is_independently_validated(store, 
     agent.context_builder = capture_context
     result = agent.run("case_37")
     assert result.status == "validated", result.validation_errors
+    assert result.validation_status == "passed"
     assert result.trace["validation_status"] == "passed"
     assert len(result.decision.allocations) == 1
     assert result.decision.allocations[0].allocation_usd == Decimal("10")

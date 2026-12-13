@@ -45,8 +45,10 @@ class AgentResult:
     """Execution result; a decision may be present but blocked and unvalidated."""
     def __init__(self, *, status: AgentStatus, case_id: str, decision: CampaignDecision | None = None,
                  validation_errors=(), error: str | None = None, trace_path: Path | None = None,
-                 trace: dict[str, Any] | None = None, usage: dict[str, Any] | None = None):
+                 trace: dict[str, Any] | None = None, usage: dict[str, Any] | None = None,
+                 validation_status: str = "not_run"):
         self.status = status
+        self.validation_status = validation_status
         self.case_id = case_id
         self.decision = decision
         self.validation_errors = tuple(validation_errors)
@@ -187,7 +189,8 @@ class CampaignAgent:
                                        if decision is not None else ()))
         trace_path = recorder.save(self.trace_dir)
         return AgentResult(status=final_status, case_id=case_id, decision=decision,
-                           validation_errors=errors, error=failure, trace_path=trace_path,
+                           validation_status=validation_status, validation_errors=errors,
+                           error=failure, trace_path=trace_path,
                            trace=recorder.to_dict(), usage=usage)
 
     def _generate_proposal(self, recorder: TraceRecorder, evidence_payload: dict) -> CampaignProposal:

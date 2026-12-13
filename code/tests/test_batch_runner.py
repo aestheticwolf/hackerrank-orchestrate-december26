@@ -294,6 +294,37 @@ def test_successful_run_is_sequential_ordered_and_independently_validated(tmp_pa
     assert runner.validate_output()["status"] == "valid"
 
 
+def test_batch_runner_accepts_campaign_agent_result_with_passed_validation_status(tmp_path):
+    from agent.campaign_agent import AgentResult
+    from agent.trace import TraceRecorder
+
+    runner, _tracker, _dataset, _requests = make_runner(
+        tmp_path, ["case_1"], {"case_1": outcome("case_1")})
+
+    class ResultAgent:
+        def __init__(self, _store, provider, *, trace_dir):
+            self.provider = provider
+            self.trace_dir = Path(trace_dir)
+
+        def run(self, case_id):
+            result_decision = decision(case_id)
+            usage = {"request_count": 0, "cost_usd": None}
+            recorder = TraceRecorder(case_id, self.provider.config.model)
+            recorder.finish(status="abstained", validation_status="passed", usage=usage)
+            trace_path = recorder.save(self.trace_dir)
+            return AgentResult(
+                status="abstained", case_id=case_id, decision=result_decision,
+                validation_status="passed", trace_path=trace_path,
+                trace=recorder.to_dict(), usage=usage)
+
+    runner.agent_factory = ResultAgent
+    result = runner.execute()
+    assert result["status"] == "complete"
+    checkpoint = json.loads(runner.checkpoint_path.read_text(encoding="utf-8"))
+    assert checkpoint["cases"]["case_1"]["execution_status"] == "abstained"
+    assert checkpoint["cases"]["case_1"]["validation_status"] == "passed"
+
+
 def test_safe_blocked_no_allocation_row_is_preserved_without_model_calls(tmp_path):
     ids = ["case_52"]
     blocked = outcome("case_52", status="blocked", validation_status="blocked")
