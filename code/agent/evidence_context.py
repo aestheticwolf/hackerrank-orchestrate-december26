@@ -51,6 +51,26 @@ class EvidenceContext:
         """Return evidence data separately from trusted system instructions."""
         payload = json.loads(json.dumps(self, default=_json_default))
         payload["case_id"] = self.case_id
+        payload["request_source_id"] = f"{self.case_id}:question"
+        # Give the model a compact, deterministic citation vocabulary sourced
+        # only from actual record provenance (plus the canonical request).
+        source_ids = {payload["request_source_id"]}
+
+        def collect_record_ids(value):
+            if isinstance(value, dict):
+                provenance = value.get("provenance")
+                if isinstance(provenance, dict):
+                    record_id = provenance.get("record_id")
+                    if isinstance(record_id, str) and record_id:
+                        source_ids.add(record_id)
+                for child in value.values():
+                    collect_record_ids(child)
+            elif isinstance(value, list):
+                for child in value:
+                    collect_record_ids(child)
+
+        collect_record_ids(payload)
+        payload["allowed_source_record_ids"] = sorted(source_ids)
         payload["evidence_semantics"] = {
             "delivery": "observed delivery through the request cutoff; not proof of a qualifying outcome",
             "measurement_availability": "measured means a source value exists; unavailable means it does not",

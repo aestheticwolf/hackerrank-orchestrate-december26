@@ -15,7 +15,7 @@ DATA = ROOT / "dataset"
 sys.path.insert(0, str(CODE))
 
 from agent.campaign_agent import CampaignAgent, CampaignProposal
-from agent.prompts import proposal_messages
+from agent.prompts import PROPOSAL_INSTRUCTIONS, SYSTEM_INSTRUCTIONS, proposal_messages
 from evidence import EvidenceStore
 from provider.ollama_provider import OllamaConfig, OllamaProvider
 
@@ -89,6 +89,80 @@ def test_agent_retrieves_all_nine_tools_and_keeps_prompts_separate(store, tmp_pa
     assert persisted["model_requests"][0]["provider_attempts"][0]["response"]["message"]["content"] == proposal_json()
     assert all(event["evidence_refs"] for event in result.trace["tool_activity"]
                if event["tool"] in {"get_case_scope", "get_campaign_ads", "get_delivery_evidence"})
+
+
+def test_prompt_requires_exact_provenance_ids_and_case88_evidence_semantics():
+    instructions = SYSTEM_INSTRUCTIONS + "\n" + PROPOSAL_INSTRUCTIONS
+    assert "provenance.record_id" in instructions
+    assert "exactly equal" in instructions and "allowed_source_record_ids" in instructions
+    for forbidden in ("section names", "table names", "database names", "category names",
+                      "delivery_report", "outcome_reports", "secondary_reports", "evidence_semantics"):
+        assert forbidden in instructions
+    assert "A delivery_id is not an outcome or secondary report ID" in instructions
+    assert "does not establish settlement" in instructions
+    assert "Measurement availability and settlement status are separate" in instructions
+    assert "ad-limit_13 is an $81 spending cap, not a fixed rollout amount" in instructions
+    assert "$22 per arm plus $6 setup pricing is test-only" in instructions
+
+
+def test_case88_payload_allowlist_contains_only_provenance_record_ids(store):
+    from agent.evidence_context import build_evidence_context
+
+    payload = build_evidence_context(store, "case_88").evidence_payload()
+    found = set()
+
+    def collect(value):
+        if isinstance(value, dict):
+            provenance = value.get("provenance")
+            if isinstance(provenance, dict) and provenance.get("record_id"):
+                found.add(provenance["record_id"])
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+
+    collect({key: value for key, value in payload.items()
+             if key not in {"allowed_source_record_ids", "evidence_semantics"}})
+    expected = found | {"case_88:question"}
+    assert payload["request_source_id"] == "case_88:question"
+    assert payload["allowed_source_record_ids"] == sorted(expected)
+    assert "ad-limit_13" in expected
+    assert not ({"delivery_report", "outcome_reports", "secondary_reports", "evidence_semantics",
+                 "delivery_report.sqlite", "outcome_reports.sqlite", "secondary_reports.sqlite"}
+                & set(payload["allowed_source_record_ids"]))
+
+
+def test_validator_rejects_section_and_table_names_but_accepts_real_report_ids():
+    from agent.decision_validator import validate_decision
+    from test_agent_foundation import _simple_decision, context, record
+
+    ctx = context(outcomes=[record(report_id="outcome-r1")],
+                  secondary=[record(report_id="secondary-r1", stage="outcome")])
+    valid = _simple_decision(ctx, refs=("outcome-r1", "secondary-r1", "case_1:question"))
+    assert not any("absent from this case context" in error for error in validate_decision(valid, ctx))
+    for fake_id in ("delivery_report", "outcome_reports", "secondary_reports", "evidence_semantics", "ad_limits"):
+        invalid = _simple_decision(ctx, refs=(fake_id,))
+        errors = validate_decision(invalid, ctx)
+        assert any(f"{fake_id!r} is absent from this case context" in error for error in errors)
+
+
+def test_case88_unsettled_outcomes_remain_unconfirmed_in_payload_and_metrics(store):
+    from agent.evidence_context import build_evidence_context
+    from agent.status_mapping import map_or_unavailable
+
+    context = build_evidence_context(store, "case_88")
+    records = [item for item in (*context.outcomes, *context.secondary_metrics)
+               if item.measurement_availability == "measured" and item.status == "unknown"]
+    outcome_records = [item for item in records if item in context.outcomes]
+    secondary_records = [item for item in records if item in context.secondary_metrics]
+    assert outcome_records and secondary_records
+    for record in records:
+        assert map_or_unavailable(record.status, measurement_available=True, is_forecast=False) == "unavailable"
+        evidence_family = "outcomes" if record in context.outcomes else "secondary_metrics"
+        payload_record = next(item for item in context.evidence_payload()[evidence_family]
+                              if item["report_id"] == record.report_id)
+        assert payload_record["status"] == "unknown"
 
 
 def test_canonical_case_is_pinned_in_all_tool_calls(store, tmp_path):
