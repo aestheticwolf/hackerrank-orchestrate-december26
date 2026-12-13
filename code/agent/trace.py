@@ -139,7 +139,12 @@ class RecordingClient:
             attempt["error"] = f"{type(exc).__name__}: {exc}"
             raise
         else:
-            attempt["response"] = json_safe(response)
+            traced_response = json_safe(response)
+            if isinstance(traced_response, dict) and isinstance(traced_response.get("message"), dict):
+                # Thinking is neither structured output nor useful trace evidence;
+                # omit it to avoid storing potentially very large private reasoning text.
+                traced_response["message"].pop("thinking", None)
+            attempt["response"] = traced_response
             return response
         finally:
             attempt["request_duration_ns"] = time.perf_counter_ns() - started

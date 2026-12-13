@@ -50,7 +50,9 @@ class FakeClient:
 def response(content="done", *, tool_calls=None, prompt=8, completion=3, model="qwen3.5:4b"):
     return SimpleNamespace(model=model, prompt_eval_count=prompt, eval_count=completion,
                            total_duration=100, eval_duration=60, load_duration=10,
+                           done_reason="stop",
                            message=SimpleNamespace(role="assistant", content=content,
+                                                   thinking="thinking is not JSON",
                                                    tool_calls=tool_calls or []))
 
 
@@ -61,15 +63,38 @@ def tool_call(name="get_campaign_brief", arguments=None):
 def test_configuration_defaults_and_environment(monkeypatch):
     for key in ["OLLAMA_BASE_URL", "OLLAMA_MODEL", "OLLAMA_TIMEOUT_SECONDS", "OLLAMA_MAX_RETRIES",
                 "OLLAMA_RETRY_DELAY_SECONDS", "OLLAMA_TEMPERATURE", "OLLAMA_NUM_CTX", "OLLAMA_NUM_PREDICT",
-                "OLLAMA_MAX_TOOL_ROUNDS"]:
+                "OLLAMA_THINK", "OLLAMA_MAX_TOOL_ROUNDS"]:
         monkeypatch.delenv(key, raising=False)
     cfg = OllamaConfig.from_env(env_file=None)
     assert cfg.model == "qwen3.5:4b"
     assert cfg.base_url == "http://localhost:11434"
+    assert cfg.think is False and cfg.num_predict == 2048
     monkeypatch.setenv("OLLAMA_MODEL", "qwen3:8b")
     monkeypatch.setenv("OLLAMA_NUM_CTX", "4096")
+    monkeypatch.setenv("OLLAMA_THINK", " YES ")
+    monkeypatch.setenv("OLLAMA_NUM_PREDICT", "3072")
     assert OllamaConfig.from_env(env_file=None).model == "qwen3:8b"
     assert OllamaConfig.from_env(env_file=None).num_ctx == 4096
+    assert OllamaConfig.from_env(env_file=None).think is True
+    assert OllamaConfig.from_env(env_file=None).num_predict == 3072
+
+
+@pytest.mark.parametrize("value", ["true", "1", "yes", "on"])
+def test_think_boolean_environment_values_are_parsed_safely(monkeypatch, value):
+    monkeypatch.setenv("OLLAMA_THINK", value)
+    assert OllamaConfig.from_env(env_file=None).think is True
+
+
+@pytest.mark.parametrize("value", ["false", "0", "no", "off"])
+def test_false_think_boolean_environment_values_are_parsed_safely(monkeypatch, value):
+    monkeypatch.setenv("OLLAMA_THINK", value)
+    assert OllamaConfig.from_env(env_file=None).think is False
+
+
+def test_invalid_think_environment_value_is_rejected(monkeypatch):
+    monkeypatch.setenv("OLLAMA_THINK", "sometimes")
+    with pytest.raises(ValueError, match="OLLAMA_THINK"):
+        OllamaConfig.from_env(env_file=None)
 
 
 @pytest.mark.parametrize("key,value", [("OLLAMA_BASE_URL", "ftp://bad"), ("OLLAMA_MODEL", " "),
@@ -87,6 +112,7 @@ def test_invalid_configuration_is_rejected(monkeypatch, key, value):
     {"retry_delay_seconds": -0.1}, {"retry_delay_seconds": float("inf")},
     {"temperature": 2.1}, {"temperature": float("nan")}, {"num_ctx": 0},
     {"num_predict": -1}, {"max_tool_rounds": 0},
+    {"think": "false"},
 ])
 def test_invalid_direct_configuration_is_rejected(kwargs):
     with pytest.raises(ValueError):
@@ -104,6 +130,16 @@ def test_normal_chat_and_usage_tracking():
     assert usage["total_tokens"] == 11 and usage["cost_usd"] is None
     assert usage["total_duration_ns"] == 100 and usage["generation_duration_ns"] == 60
     assert usage["load_duration_ns"] == 10 and usage["request_duration_ns"] is not None
+    assert client.calls[0]["think"] is False
+    assert client.calls[0]["options"]["num_predict"] == 2048
+
+
+def test_explicit_thinking_configuration_is_passed_to_ollama():
+    client = FakeClient([response("hello")])
+    OllamaProvider(OllamaConfig(max_retries=0, think=True, num_predict=512), client).chat(
+        [{"role": "user", "content": "hi"}])
+    assert client.calls[0]["think"] is True
+    assert client.calls[0]["options"]["num_predict"] == 512
 
 
 def test_structured_output_validates_pydantic_model():
@@ -119,6 +155,31 @@ def test_invalid_structured_output_is_rejected(content):
     provider = OllamaProvider(OllamaConfig(max_retries=0), FakeClient([response(content)]))
     with pytest.raises(InvalidResponseError):
         provider.structured([{"role": "user", "content": "x"}], Answer)
+
+
+@pytest.mark.parametrize("content,done_reason", [("", "stop"), ("  \n", "stop"),
+                                                   ('{"answer":"yes","confidence":0.9}', "length")])
+def test_empty_or_truncated_structured_content_is_rejected_with_diagnostics(content, done_reason):
+    item = response(content, completion=256)
+    item.done_reason = done_reason
+    item.message.thinking = '{"answer":"yes","confidence":0.99}'
+    provider = OllamaProvider(OllamaConfig(max_retries=0), FakeClient([item]))
+    with pytest.raises(InvalidResponseError) as error:
+        provider.structured([{"role": "user", "content": "x"}], Answer)
+    assert error.value.diagnostics == {
+        "done_reason": done_reason,
+        "generated_token_count": 256,
+        "content_length": len(content),
+    }
+    assert "done_reason=" in str(error.value) and "content_length=" in str(error.value)
+
+
+def test_valid_structured_json_uses_content_not_thinking():
+    item = response('{"answer":"from content","confidence":0.8}')
+    item.message.thinking = '{"answer":"from thinking","confidence":1.0}'
+    provider = OllamaProvider(OllamaConfig(max_retries=0), FakeClient([item]))
+    parsed = provider.structured([{"role": "user", "content": "x"}], Answer)
+    assert parsed == Answer(answer="from content", confidence=0.8)
 
 
 def test_health_check_success_and_missing_model():

@@ -44,6 +44,7 @@ class ScriptedClient:
         return SimpleNamespace(
             model="qwen3.5:4b",
             message=SimpleNamespace(role="assistant", content=response),
+            done_reason="stop",
             prompt_eval_count=17, eval_count=9, total_duration=1000,
             eval_duration=700, load_duration=100,
         )
@@ -143,8 +144,24 @@ def test_invalid_structured_responses_get_one_bounded_repair_attempt(store, tmp_
     assert result.status == "failed"
     assert len(client.calls) == 2
     assert provider.usage.request_count == 2
+    assert provider.usage.retry_count == 1
     assert result.error and "CampaignProposal" in result.error
     assert len(result.trace["model_requests"]) == 2
+    first, second = result.trace["model_requests"]
+    assert first["messages"] == second["messages"]
+    assert first["response_schema"] == second["response_schema"]
+    assert client.calls[0]["format"] == client.calls[1]["format"]
+    assert first["messages"][0]["role"] == "system"
+    assert first["messages"][1]["role"] == "user"
+    assert first["outcome"] == "invalid_response"
+    assert second["outcome"] == "invalid_response"
+    assert first["response_diagnostics"] == {
+        "done_reason": "stop", "generated_token_count": 9,
+        "content_length": len("{bad"),
+    }
+    first_response = first["provider_attempts"][0]["response"]
+    assert first_response["message"]["content"] == "{bad"
+    assert "thinking" not in first_response["message"]
 
 
 def test_provider_retry_is_traced_and_usage_is_actual(store, tmp_path):

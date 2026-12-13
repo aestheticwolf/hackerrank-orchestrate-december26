@@ -32,7 +32,9 @@ class ModelUnavailableError(ProviderError):
 
 
 class InvalidResponseError(ProviderError):
-    pass
+    def __init__(self, message: str, *, diagnostics: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.diagnostics = diagnostics or {}
 
 
 class ToolExecutionError(ProviderError):
@@ -56,7 +58,8 @@ class OllamaConfig:
     retry_delay_seconds: float = 0.5
     temperature: float = 0.2
     num_ctx: int | None = None
-    num_predict: int | None = None
+    num_predict: int = 2048
+    think: bool = False
     max_tool_rounds: int = 4
 
     def __post_init__(self) -> None:
@@ -80,7 +83,9 @@ class OllamaConfig:
         self._validate_number("OLLAMA_RETRY_DELAY_SECONDS", self.retry_delay_seconds, minimum=0)
         self._validate_number("OLLAMA_TEMPERATURE", self.temperature, minimum=0, maximum=2)
         self._validate_optional_integer("OLLAMA_NUM_CTX", self.num_ctx)
-        self._validate_optional_integer("OLLAMA_NUM_PREDICT", self.num_predict)
+        self._validate_integer("OLLAMA_NUM_PREDICT", self.num_predict, minimum=1)
+        if not isinstance(self.think, bool):
+            raise ValueError("OLLAMA_THINK must be a boolean")
         self._validate_integer("OLLAMA_MAX_TOOL_ROUNDS", self.max_tool_rounds, minimum=1)
 
     @staticmethod
@@ -133,6 +138,16 @@ class OllamaConfig:
             if value < 1:
                 raise ValueError(f"{name} must be >= 1 when set")
             return value
+        def boolean(name: str, default: bool) -> bool:
+            raw = os.getenv(name)
+            if raw is None:
+                return default
+            value = raw.strip().casefold()
+            if value in {"true", "1", "yes", "on"}:
+                return True
+            if value in {"false", "0", "no", "off"}:
+                return False
+            raise ValueError(f"{name} must be one of true/false, 1/0, yes/no, or on/off")
         base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/")
         model = os.getenv("OLLAMA_MODEL", "qwen3.5:4b").strip()
         temperature = number("OLLAMA_TEMPERATURE", 0.2)
@@ -142,7 +157,8 @@ class OllamaConfig:
                    retry_delay_seconds=number("OLLAMA_RETRY_DELAY_SECONDS", 0.5),
                    temperature=temperature,
                    num_ctx=optional_integer("OLLAMA_NUM_CTX"),
-                   num_predict=optional_integer("OLLAMA_NUM_PREDICT"),
+                   num_predict=integer("OLLAMA_NUM_PREDICT", 2048, 1),
+                   think=boolean("OLLAMA_THINK", False),
                    max_tool_rounds=integer("OLLAMA_MAX_TOOL_ROUNDS", 4, 1))
 
 
@@ -240,11 +256,10 @@ class OllamaProvider:
         }
 
     def _options(self) -> dict[str, Any]:
-        options: dict[str, Any] = {"temperature": self.config.temperature}
+        options: dict[str, Any] = {"temperature": self.config.temperature,
+                                   "num_predict": self.config.num_predict}
         if self.config.num_ctx is not None:
             options["num_ctx"] = self.config.num_ctx
-        if self.config.num_predict is not None:
-            options["num_predict"] = self.config.num_predict
         return options
 
     def _chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
@@ -252,7 +267,7 @@ class OllamaProvider:
             started = time.perf_counter_ns()
             try:
                 response = self.client.chat(model=self.config.model, messages=messages,
-                                            options=self._options(), **kwargs)
+                                            options=self._options(), think=self.config.think, **kwargs)
             except ollama.ResponseError as exc:
                 self._record_attempt(time.perf_counter_ns() - started, succeeded=False)
                 if exc.status_code == 404:
@@ -325,12 +340,40 @@ class OllamaProvider:
     def structured(self, messages: list[dict[str, Any]], response_model: type[T]) -> T:
         schema = response_model.model_json_schema()
         response = self._chat(messages, format=schema)
-        content = self._message_content(response)
+        message = self._message(response)
+        raw_content = self._get(message, "content")
+        content = raw_content if isinstance(raw_content, str) else ""
+        diagnostics = self._response_diagnostics(response, content)
+        if diagnostics["done_reason"] == "length":
+            raise InvalidResponseError(
+                f"Ollama structured response was truncated: {self._format_diagnostics(diagnostics)}",
+                diagnostics=diagnostics)
+        if not content.strip():
+            raise InvalidResponseError(
+                f"Ollama structured response content was empty: {self._format_diagnostics(diagnostics)}",
+                diagnostics=diagnostics)
         try:
             parsed = json.loads(content)
             return response_model.model_validate(parsed)
         except (json.JSONDecodeError, ValidationError) as exc:
-            raise InvalidResponseError(f"Model response did not match {response_model.__name__}: {exc}") from exc
+            raise InvalidResponseError(
+                f"Model response did not match {response_model.__name__}: {exc}; "
+                f"{self._format_diagnostics(diagnostics)}", diagnostics=diagnostics) from exc
+
+    @classmethod
+    def _response_diagnostics(cls, response: Any, content: str) -> dict[str, Any]:
+        token_count = cls._get(response, "eval_count")
+        return {
+            "done_reason": cls._get(response, "done_reason"),
+            "generated_token_count": token_count if isinstance(token_count, int) else None,
+            "content_length": len(content),
+        }
+
+    @staticmethod
+    def _format_diagnostics(diagnostics: dict[str, Any]) -> str:
+        return (f"done_reason={diagnostics['done_reason']!r}, "
+                f"generated_token_count={diagnostics['generated_token_count']!r}, "
+                f"content_length={diagnostics['content_length']}")
 
     def health_check(self) -> dict[str, Any]:
         try:

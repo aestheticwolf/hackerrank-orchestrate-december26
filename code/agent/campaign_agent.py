@@ -196,23 +196,30 @@ class CampaignAgent:
         schema = CampaignProposal.model_json_schema()
         for attempt in range(self.max_proposal_attempts):
             request_record = recorder.begin_model_request(messages, schema)
+            request_record["proposal_attempt"] = attempt + 1
+            request_record["outcome"] = "pending"
             if self._recording_client is not None:
                 self._recording_client.current_request = request_record
             try:
                 proposal = self.provider.structured(messages, CampaignProposal)
                 request_record["structured_result"] = json_safe(proposal)
+                request_record["outcome"] = "success"
                 return proposal
             except InvalidResponseError as exc:
                 request_record["error"] = f"{type(exc).__name__}: {exc}"
+                request_record["response_diagnostics"] = json_safe(exc.diagnostics)
+                request_record["outcome"] = "invalid_response"
                 last_error = exc
                 if attempt + 1 >= self.max_proposal_attempts:
                     raise
-                messages = messages + [
-                    {"role": "assistant", "content": "The previous response failed the requested JSON schema."},
-                    {"role": "user", "content": "Return a corrected proposal matching the schema exactly. Reassess only the evidence JSON already provided; do not add claims."},
-                ]
+                # Retry the same complete canonical evidence and system prompt;
+                # structured() resends the same response schema on every call.
+                usage = getattr(self.provider, "usage", None)
+                if usage is not None and hasattr(usage, "retry_count"):
+                    usage.retry_count += 1
             except Exception as exc:
                 request_record["error"] = f"{type(exc).__name__}: {exc}"
+                request_record["outcome"] = "failed"
                 raise
             finally:
                 if self._recording_client is not None:
