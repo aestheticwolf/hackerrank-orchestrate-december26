@@ -68,6 +68,15 @@ class TraceRecorder:
         self.status = "running"
         self.usage: dict[str, Any] | None = None
         self.evidence_refs: list[str] = []
+        self.proposal_recovery: dict[str, Any] | None = None
+
+    def record_proposal_recovery(self, *, errors, strategy: str, outcome: str) -> None:
+        """Record rejected model-proposal issues separately from final validation."""
+        self.proposal_recovery = {
+            "strategy": strategy,
+            "outcome": outcome,
+            "proposal_validation_errors": list(errors),
+        }
 
     def record_tool(self, name: str, arguments: dict[str, Any], result: Any) -> None:
         self.tool_activity.append({
@@ -102,7 +111,8 @@ class TraceRecorder:
             "status": self.status, "tool_activity": self.tool_activity,
             "model_requests": self.model_requests, "usage": self.usage,
             "evidence_refs": self.evidence_refs, "validation_status": self.validation_status,
-            "validation_errors": self.validation_errors, "error": self.error,
+            "validation_errors": self.validation_errors,
+            "proposal_recovery": json_safe(self.proposal_recovery), "error": self.error,
         }
 
     def save(self, directory: Path | str) -> Path:

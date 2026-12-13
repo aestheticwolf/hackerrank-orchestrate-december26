@@ -119,8 +119,9 @@ def test_case_specific_prompt_safeguards_are_injected_only_with_matching_evidenc
 
     case88_payload = build_evidence_context(store, "case_88").evidence_payload()
     case88_system = proposal_messages(case88_payload)[0]["content"]
-    assert "For case_88, ad-limit_13 is an $81 spending cap, not a fixed rollout amount" in case88_system
-    assert "$22 per arm plus $6 setup pricing is test-only" in case88_system
+    assert "ad-limit_13 has target_status conflicting and is the $81 maximum spending cap for the current rollout placement" in case88_system
+    assert "The separate New York test has $22 per arm plus $6 setup pricing" in case88_system
+    assert "those prices are test-only" in case88_system
     assert "Neither item authorizes an arbitrary positive rollout amount" in case88_system
 
     # The case ID alone is insufficient; its specifically named source record
@@ -187,6 +188,192 @@ def test_case88_unsettled_outcomes_remain_unconfirmed_in_payload_and_metrics(sto
         payload_record = next(item for item in context.evidence_payload()[evidence_family]
                               if item["report_id"] == record.report_id)
         assert payload_record["status"] == "unknown"
+
+
+def test_case88_rationale_distinguishes_cap_and_test_costs_with_record_citations(store, tmp_path):
+    from agent.evidence_context import build_evidence_context
+
+    context = build_evidence_context(store, "case_88")
+    outcome_ids = sorted(row.provenance.record_id for row in context.outcomes
+                         if row.event == context.request.success_event and row.status == "unknown")
+    secondary_ids = sorted(row.provenance.record_id for row in context.secondary_metrics
+                           if row.metric == context.request.secondary_metric and row.status == "unknown")
+    rationale = (
+        "ad-limit_13 has target_status conflicting and is the $81 maximum spending cap for the current rollout placement, not authorization to spend $81. "
+        "The separate New York test is $22 per arm plus $6 setup, and those prices are test-only. "
+        f"The qualifying outcomes remain unsettled in {', '.join(outcome_ids)}. "
+        f"The secondary metric remains unknown in {', '.join(secondary_ids)}. No allocation is supported.")
+    refs = [{"source_id": source_id, "detail": "Canonical Case 88 evidence"}
+            for source_id in ["ad-limit_13", *outcome_ids, *secondary_ids]]
+    agent, _, _ = make_agent(store, tmp_path, [proposal_json(rationale=rationale, evidence_refs=refs)])
+    result = agent.run("case_88")
+    assert result.status == "abstained"
+    final_refs = {item.source_id for item in result.decision.evidence_refs}
+    assert {"ad-limit_13", *outcome_ids, *secondary_ids}.issubset(final_refs)
+    assert "$81 maximum spending cap" in result.decision.rationale
+    assert "$22 per arm plus $6 setup" in result.decision.rationale
+
+
+def test_case88_material_rationale_claims_require_source_citations(store, tmp_path):
+    from agent.evidence_context import build_evidence_context
+
+    context = build_evidence_context(store, "case_88")
+    rationale = (
+        "ad-limit_13 has target_status conflicting and is the $81 maximum spending cap for the current rollout placement, not authorization to spend $81. "
+        "The separate New York test is $22 per arm plus $6 setup and is test-only. "
+        "Qualifying outcomes remain unsettled, and the secondary metric remains unknown.")
+    agent, _, _ = make_agent(store, tmp_path, [proposal_json(rationale=rationale)])
+    proposal = CampaignProposal.model_validate(json.loads(proposal_json(rationale=rationale)))
+    errors = agent._proposal_safety_errors(proposal, context)
+    assert any("ad-limit_13" in error and "evidence_refs_json" in error for error in errors)
+    assert any("outcome report citations" in error for error in errors)
+    assert any("secondary report citations" in error for error in errors)
+    result = agent.run("case_88")
+    assert result.status == "abstained"
+    assert result.validation_status == "passed"
+    assert result.decision.allocations == []
+    assert "No allocation is made because the model proposal failed" in result.decision.rationale
+    assert result.trace["proposal_recovery"]["outcome"] == "recovered"
+
+
+def test_case88_invalid_citation_proposal_recovers_to_cited_zero_budget_abstention(store, tmp_path):
+    from agent.evidence_context import build_evidence_context
+
+    context = build_evidence_context(store, "case_88")
+    empty_citation_proposal = proposal_json(rationale=(
+        "Qualifying outcomes are unsettled, the secondary metric is unknown, and ad-limit_13 is test pricing."))
+    agent, _, _ = make_agent(store, tmp_path, [empty_citation_proposal])
+    result = agent.run("case_88")
+    assert result.status == "abstained"
+    assert result.validation_status == "passed"
+    assert result.decision.allocations == []
+    assert result.decision.unallocated_budget_usd == context.request.budget_usd == Decimal("166")
+    refs = {item.source_id for item in result.decision.evidence_refs}
+    expected_outcomes = {row.provenance.record_id for row in context.outcomes
+                         if row.event == context.request.success_event and row.status == "unknown"}
+    expected_secondary = {row.provenance.record_id for row in context.secondary_metrics
+                          if row.metric == context.request.secondary_metric and row.status == "unknown"}
+    assert "ad-limit_13" in refs
+    assert expected_outcomes.issubset(refs)
+    assert expected_secondary.issubset(refs)
+    assert "target_status conflicting" in result.decision.rationale
+    assert "test-only" in result.decision.rationale
+    assert "$166" in result.decision.rationale
+    assert "campaign budget of $600" not in result.decision.rationale
+    assert result.trace["proposal_recovery"]["outcome"] == "recovered"
+    assert result.trace["proposal_recovery"]["proposal_validation_errors"]
+    recorded_errors = result.trace["proposal_recovery"]["proposal_validation_errors"]
+    assert len(recorded_errors) == len(set(recorded_errors))
+    assert "confirmed requests" not in result.decision.rationale.lower()
+    from agent.decision_validator import validate_decision
+    assert not validate_decision(result.decision, context)
+
+
+def test_case88_noncanonical_budget_claim_is_rejected(store, tmp_path):
+    from agent.evidence_context import build_evidence_context
+
+    context = build_evidence_context(store, "case_88")
+    proposal = CampaignProposal.model_validate(json.loads(proposal_json(
+        rationale="The total campaign budget of $600 remains unallocated.")))
+    agent, _, _ = make_agent(store, tmp_path, [proposal.model_dump_json()])
+    errors = agent._proposal_safety_errors(proposal, context)
+    assert any("differs from canonical request budget $166" in error for error in errors)
+
+
+def test_case88_positive_allocation_with_spending_policy_errors_is_not_recovered(store, tmp_path):
+    from agent.evidence_context import build_evidence_context
+
+    context = build_evidence_context(store, "case_88")
+    proposal = proposal_json(
+        allocations=[{"ad_variant_id": "ad_01", "scope": {"scope_id": "scope_289"},
+                      "allocation_usd": "81"}],
+        rationale="ad-limit_13 has target_status conflicting and is the $81 maximum cap; no authorization.")
+    agent, _, _ = make_agent(store, tmp_path, [proposal])
+    result = agent.run("case_88")
+    assert result.status == "blocked"
+    assert result.trace.get("proposal_recovery") is None
+    assert any("no source that supports a proposed spend amount" in error
+               for error in result.validation_errors)
+
+
+def test_evidence_context_integrity_failure_is_not_recovered_as_abstention(store, tmp_path):
+    agent, _, _ = make_agent(store, tmp_path, [proposal_json()])
+
+    def broken_context(*_args, **_kwargs):
+        raise RuntimeError("synthetic evidence provenance failure")
+
+    agent.context_builder = broken_context
+    result = agent.run("case_37")
+    assert result.status == "failed"
+    assert result.decision is None
+    assert result.trace.get("proposal_recovery") is None
+    assert "synthetic evidence provenance failure" in result.error
+
+
+def test_case88_cited_but_misclassified_ad_limit_pricing_is_rejected(store, tmp_path):
+    from agent.evidence_context import build_evidence_context
+
+    context = build_evidence_context(store, "case_88")
+    rationale = (
+        "ad-limit_13 has target_status conflicting and is the $81 current rollout cap, not authorization to spend that amount, and its test-only pricing is $22 per arm plus $6 setup. "
+        "No allocation is supported.")
+    proposal = CampaignProposal.model_validate(json.loads(proposal_json(
+        rationale=rationale,
+        evidence_refs=[{"source_id": "ad-limit_13", "detail": "Placement clearance"}])))
+    agent, _, _ = make_agent(store, tmp_path, [proposal.model_dump_json()])
+    errors = agent._proposal_safety_errors(proposal, context)
+    assert any("keep the $22/$6 test pricing separate" in error for error in errors)
+    result = agent.run("case_88")
+    assert result.status == "abstained"
+    assert result.validation_status == "passed"
+    assert "target_status conflicting" in result.decision.rationale
+    assert "The separate New York test pricing is $22 per arm plus $6 setup" in result.decision.rationale
+
+
+def test_case88_report_ids_must_appear_in_rationale_not_only_refs(store, tmp_path):
+    from agent.evidence_context import build_evidence_context
+
+    context = build_evidence_context(store, "case_88")
+    ids = [row.provenance.record_id for row in context.outcomes
+           if row.event == context.request.success_event and row.status == "unknown"]
+    ids.extend(row.provenance.record_id for row in context.secondary_metrics
+               if row.metric == context.request.secondary_metric and row.status == "unknown")
+    rationale = "ad-limit_13 has target_status conflicting and is the $81 cap, not authorization. The separate $22 per arm plus $6 setup test is test-only. " \
+                "Outcome evidence is unsettled and the secondary metric remains unknown."
+    refs = [{"source_id": "ad-limit_13", "detail": "Placement cap"},
+            *[{"source_id": source_id, "detail": "Report"} for source_id in ids]]
+    proposal = CampaignProposal.model_validate(json.loads(proposal_json(rationale=rationale, evidence_refs=refs)))
+    agent, _, _ = make_agent(store, tmp_path, [proposal.model_dump_json()])
+    errors = agent._proposal_safety_errors(proposal, context)
+    assert any("without naming outcome report IDs" in error for error in errors)
+    assert any("without naming secondary report IDs" in error for error in errors)
+
+
+def test_case88_delivery_count_cannot_be_described_as_confirmed_outcomes(store, tmp_path):
+    from agent.evidence_context import build_evidence_context
+
+    context = build_evidence_context(store, "case_88")
+    proposal = CampaignProposal.model_validate(json.loads(proposal_json(
+        rationale="delivery_753 reports 21 confirmed qualifying requests.")))
+    agent, _, _ = make_agent(store, tmp_path, [proposal.model_dump_json()])
+    errors = agent._proposal_safety_errors(proposal, context)
+    assert any("cannot use delivery record delivery_753 as proof" in error for error in errors)
+
+
+def test_case88_delivery_ids_cannot_replace_unknown_outcome_report_citations(store, tmp_path):
+    from agent.evidence_context import build_evidence_context
+
+    context = build_evidence_context(store, "case_88")
+    delivery_ids = [row.delivery_id for row in context.delivery[:3]]
+    wrong_refs = [{"source_id": value, "detail": "Delivery record"} for value in delivery_ids]
+    rationale = ("ad-limit_13 has target_status conflicting and is the $81 maximum spending cap for the current rollout placement, not authorization to spend $81. "
+                 "The separate New York test is $22 per arm plus $6 setup and is test-only. "
+                 "Qualifying outcomes are unsettled based on " + ", ".join(delivery_ids) + ".")
+    agent, _, _ = make_agent(store, tmp_path, [proposal_json(rationale=rationale, evidence_refs=wrong_refs)])
+    proposal = CampaignProposal.model_validate(json.loads(proposal_json(rationale=rationale, evidence_refs=wrong_refs)))
+    errors = agent._proposal_safety_errors(proposal, context)
+    assert any("missing outcome report citations" in error for error in errors)
+    assert any("cannot use delivery record delivery_753 as proof" in error for error in errors)
 
 
 def test_case37_request_citation_requires_exact_allowlisted_question_source(store):
@@ -435,12 +622,32 @@ def _funded_proposal(context, *, rationale="Synthetic test fixture: observed met
             break
     ad, scope = pair or (next(ad for ad in context.campaign_ads if ad.allocation_candidate),
                          next(scope for scope in context.scopes if scope.eligible))
+    evidence_refs = [
+        {"source_id": ad.provenance.record_id, "detail": "Synthetic fixture: campaign ad provenance"},
+        {"source_id": scope.provenance.record_id, "detail": "Synthetic fixture: eligible scope provenance"},
+    ]
+    rationale_lower = rationale.casefold()
+    if "outcome" in rationale_lower and any(word in rationale_lower for word in
+                                             ("unknown", "unsettled", "unconfirmed", "unavailable", "pending")):
+        rows = [row for row in context.outcomes if row.event == context.request.success_event
+                and row.stage == "outcome" and row.status in {"unknown", "pending", "partial_window", "unavailable"}]
+        ids = sorted({row.provenance.record_id for row in rows if row.provenance.record_id})
+        evidence_refs.extend({"source_id": source_id, "detail": "Canonical qualifying outcome report"}
+                             for source_id in ids)
+        if ids and not any(source_id in rationale for source_id in ids):
+            rationale += " Qualifying outcome reports: " + ", ".join(ids) + "."
+    if ("secondary" in rationale_lower or context.request.secondary_metric.casefold() in rationale_lower) and any(
+            word in rationale_lower for word in ("unknown", "unsettled", "unconfirmed", "unavailable", "pending")):
+        rows = [row for row in context.secondary_metrics if row.metric == context.request.secondary_metric
+                and row.status in {"unknown", "pending", "partial_window", "unavailable"}]
+        ids = sorted({row.provenance.record_id for row in rows if row.provenance.record_id})
+        evidence_refs.extend({"source_id": source_id, "detail": "Canonical secondary report"}
+                             for source_id in ids)
+        if ids and not any(source_id in rationale for source_id in ids):
+            rationale += " Secondary reports: " + ", ".join(ids) + "."
     return proposal_json(
         allocations=[{"ad_variant_id": ad.ad_id, "scope": {"scope_id": scope.scope_id}, "allocation_usd": "10"}],
-        evidence_refs=[
-            {"source_id": ad.provenance.record_id, "detail": "Synthetic fixture: campaign ad provenance"},
-            {"source_id": scope.provenance.record_id, "detail": "Synthetic fixture: eligible scope provenance"},
-        ], rationale=rationale)
+        evidence_refs=evidence_refs, rationale=rationale)
 
 
 def _allow_synthetic_amount_basis(monkeypatch, context, amount=Decimal("10")):
@@ -510,10 +717,11 @@ def test_case37_actual_evidence_cannot_support_arbitrary_one_dollar_allocation(s
                        {"source_id": scope.provenance.record_id, "detail": "Eligible scope"},
                        {"source_id": "outcome-report_2770", "detail": "Outcome remains unsettled"},
                        {"source_id": "secondary-report_1384", "detail": "Secondary compliance unavailable"}],
-        rationale="Outcome evidence is unsettled and the secondary rate is unavailable; no confirmed cost or compliance is claimed.")
+        rationale=("Outcome evidence is unsettled in outcome-report_2770 and the secondary rate is unavailable in "
+                   "secondary-report_1384; no confirmed cost or compliance is claimed."))
     agent, _, _ = make_agent(store, tmp_path, [proposal])
     result = agent.run("case_37")
-    assert result.status == "abstained"
+    assert result.status == "abstained", result.validation_errors
     assert result.decision.allocations == []
     assert result.decision.unallocated_budget_usd == Decimal("130")
     assert "no source supports a proposed spend amount" in result.decision.rationale
@@ -711,10 +919,20 @@ def test_requested_real_case_assessments_use_mocked_model_and_supplied_evidence(
         if case_id == "case_52":
             assert client.calls == []
     from agent.evidence_context import build_evidence_context
-    case37_abstention = proposal_json(rationale=(
-        "The available outcome report is unsettled and secondary evidence is unavailable. "
-        "No placement-specific cost comparison or source-backed spend amount can be established, "
-        "so leave the full budget unallocated."))
+    case37_context = build_evidence_context(store, "case_37")
+    case37_outcomes = [row.provenance.record_id for row in case37_context.outcomes
+                       if row.event == case37_context.request.success_event
+                       and row.status in {"unknown", "pending", "partial_window", "unavailable"}]
+    case37_secondary = [row.provenance.record_id for row in case37_context.secondary_metrics
+                        if row.metric == case37_context.request.secondary_metric
+                        and row.status in {"unknown", "pending", "partial_window", "unavailable"}]
+    case37_refs = [{"source_id": source_id, "detail": "Canonical unsettled report"}
+                   for source_id in [*case37_outcomes, *case37_secondary]]
+    case37_abstention = proposal_json(evidence_refs=case37_refs, rationale=(
+        "The available outcome reports " + ", ".join(case37_outcomes) + " are unsettled and secondary reports "
+        + ", ".join(case37_secondary) + " are unavailable. "
+        + "Evidence cannot establish a placement-specific cost comparison or source-backed spend amount, "
+        + "so leave the full budget unallocated."))
     agent, _, _ = make_agent(store, tmp_path / "case_37", [case37_abstention])
     result = agent.run("case_37")
     assessments["case_37"] = result.status

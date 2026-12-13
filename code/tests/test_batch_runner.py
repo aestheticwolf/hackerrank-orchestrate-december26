@@ -325,7 +325,7 @@ def test_batch_runner_accepts_campaign_agent_result_with_passed_validation_statu
     assert checkpoint["cases"]["case_1"]["validation_status"] == "passed"
 
 
-def test_batch_runner_rejects_and_does_not_publish_invalid_request_citation(tmp_path):
+def test_batch_runner_publishes_deterministic_abstention_for_invalid_model_citation(tmp_path):
     from evidence import EvidenceStore
     from provider.ollama_provider import OllamaConfig, OllamaProvider
 
@@ -367,10 +367,17 @@ def test_batch_runner_rejects_and_does_not_publish_invalid_request_citation(tmp_
     result = runner.execute()
     checkpoint = json.loads(runner.checkpoint_path.read_text(encoding="utf-8"))
     record = checkpoint["cases"]["case_37"]
-    assert result["status"] == "incomplete"
-    assert record["publishable"] is False
-    assert "case_37' is absent from this case context" in record["error_information"]
-    assert not runner.output_csv.exists()
+    assert result["status"] == "complete"
+    assert record["publishable"] is True
+    assert record["execution_status"] == "abstained"
+    assert runner.output_csv.exists()
+    row = batch._read_rows(runner.output_csv)[1][0]
+    decision = batch._decision_from_row(row)
+    assert decision.allocations == []
+    assert decision.unallocated_budget_usd == Decimal("130")
+    assert "case_37" not in {item.source_id for item in decision.evidence_refs}
+    trace = json.loads(Path(record["trace_location"]).read_text(encoding="utf-8"))
+    assert trace["proposal_recovery"]["outcome"] == "recovered"
 
 
 def test_safe_blocked_no_allocation_row_is_preserved_without_model_calls(tmp_path):

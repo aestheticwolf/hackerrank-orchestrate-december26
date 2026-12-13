@@ -21,6 +21,7 @@ from .amount_basis import (AdditionalSpendAuthorization, ApprovedSpendCap,
                            request_total_basis, resolve_amount_bases,
                            rollout_amount_conflicts)
 from .evidence_context import allowed_source_record_ids
+from .citation_validation import rationale_citation_errors
 
 
 def _finite_decimal(value, label: str, errors: list[str]) -> Decimal | None:
@@ -392,6 +393,9 @@ def validate_decision(decision: CampaignDecision, context) -> list[str]:
         sourced_date = evidence_dates.get(reference.source_id)
         if sourced_date is not None and sourced_date > req.as_of:
             errors.append(f"evidence reference {reference.source_id!r} was reported after the request cutoff")
+    errors.extend(rationale_citation_errors(
+        decision.rationale, context, {reference.source_id for reference in decision.evidence_refs},
+        ((item.ad_variant_id, item.scope.scope_id) for item in decision.allocations)))
 
     for placement in decision.decision_metrics:
         ad_id, scope_id = placement.ad_variant_id, placement.scope.scope_id

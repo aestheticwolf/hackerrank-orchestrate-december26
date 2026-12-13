@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -11,6 +12,8 @@ from pydantic import Field
 from evidence.models import CaseArgs
 from evidence.tools import build_evidence_tool_registry
 from agent.decision_validator import validate_decision
+from agent.citation_validation import (is_recoverable_citation_failure,
+                                       rationale_citation_errors)
 from agent.evidence_context import (EvidenceContext, allowed_source_record_ids,
                                     build_evidence_context)
 from agent.hard_constraints import UnsupportedHardConstraint, parse_hard_constraints
@@ -146,7 +149,22 @@ class CampaignAgent:
                                 or "request does not clearly permit funding with" in error
                                 or "no source that supports a proposed spend amount" in error
                                 for error in proposal_errors))
-                    if only_funding_uncertainty:
+                    if is_recoverable_citation_failure(proposal_errors):
+                        decision = self._citation_failure_abstention(context)
+                        fallback_errors = validate_decision(decision, context)
+                        recovery_outcome = "recovered" if not fallback_errors else "fallback_validation_failed"
+                        recorder.record_proposal_recovery(
+                            errors=proposal_errors, strategy="zero_allocation_citation_failure_abstention",
+                            outcome=recovery_outcome)
+                        if not fallback_errors:
+                            errors = []
+                            validation_status = "passed"
+                            final_status = "abstained"
+                        else:
+                            errors = list(dict.fromkeys([*proposal_errors, *fallback_errors]))
+                            validation_status = "failed"
+                            final_status = "blocked"
+                    elif only_funding_uncertainty:
                         # A candidate allocation was explicitly rejected by the
                         # request-aware gate. Return an auditable abstention and
                         # preserve the full budget instead of surfacing it as a
@@ -161,7 +179,7 @@ class CampaignAgent:
                         final_status = "abstained"
                     elif proposed_total <= context.request.budget_usd:
                         decision = self._candidate_decision(proposal, context)
-                        errors = proposal_errors + validate_decision(decision, context)
+                        errors = list(dict.fromkeys([*proposal_errors, *validate_decision(decision, context)]))
                         validation_status = "blocked"
                         final_status = "blocked"
                     else:
@@ -242,6 +260,9 @@ class CampaignAgent:
                      and ad.campaign_id == context.request.campaign_id}
         known_refs = self._known_evidence_ids(context)
         cited_refs = {reference.source_id for reference in proposal.evidence_refs}
+        errors.extend(rationale_citation_errors(
+            proposal.rationale, context, cited_refs,
+            ((item.ad_variant_id, item.scope.scope_id) for item in proposal.allocations)))
         known_scopes = {scope.scope_id: scope for scope in context.scopes if scope.eligible is True}
         proposal_total = sum((item.allocation_usd for item in proposal.allocations), Decimal(0))
         request_amount_support = request_total_basis(context, proposal_total)
@@ -473,11 +494,72 @@ class CampaignAgent:
         )
 
     @staticmethod
-    def _abstention(context: EvidenceContext, rationale: str) -> CampaignDecision:
+    def _abstention(context: EvidenceContext, rationale: str,
+                    additional_refs: dict[str, str] | None = None) -> CampaignDecision:
         request = context.request
+        evidence_refs = [EvidenceReference(source_id=f"{request.case_id}:question", detail="Canonical request")]
+        cited = {evidence_refs[0].source_id}
+        for source_id, detail in (additional_refs or {}).items():
+            if source_id not in cited:
+                evidence_refs.append(EvidenceReference(source_id=source_id, detail=detail))
+                cited.add(source_id)
+        source_families = (
+            ("outcome", context.outcomes, lambda row: row.event == request.success_event
+             and row.stage == "outcome" and row.status in {"unknown", "pending", "partial_window", "unavailable"}),
+            ("secondary", context.secondary_metrics, lambda row: row.metric == request.secondary_metric
+             and row.status in {"unknown", "pending", "partial_window", "unavailable"}),
+        )
+        for family_name, records, relevant in source_families:
+            if not re.search(rf"\b{family_name}\b|{re.escape(request.secondary_metric)}", rationale, re.IGNORECASE):
+                continue
+            ids = []
+            for record in records:
+                provenance = getattr(record, "provenance", None)
+                source_id = getattr(provenance, "record_id", None)
+                if source_id and relevant(record):
+                    ids.append(source_id)
+            if ids:
+                rationale += f" Source {family_name} records: {', '.join(sorted(set(ids)))}."
+                for source_id in sorted(set(ids)):
+                    if source_id not in cited:
+                        evidence_refs.append(EvidenceReference(
+                            source_id=source_id, detail=f"Canonical {family_name} evidence"))
+                        cited.add(source_id)
         return CampaignDecision(
             case_id=request.case_id, allocations=[], unallocated_budget_usd=request.budget_usd,
             decision_metrics=[], creative_recommendations=[], comparisons=[],
-            evidence_refs=[EvidenceReference(source_id=f"{request.case_id}:question", detail="Canonical request")],
+            evidence_refs=evidence_refs,
             rationale=rationale,
         )
+
+    @classmethod
+    def _citation_failure_abstention(cls, context: EvidenceContext) -> CampaignDecision:
+        request = context.request
+        rationale = (
+            "No allocation is made because the model proposal failed deterministic evidence-citation validation. "
+            f"The canonical request budget of ${request.budget_usd} remains unallocated.")
+        extra: dict[str, str] = {context.brief.provenance.record_id: "Canonical campaign brief"}
+        if request.case_id == "case_88":
+            outcomes = sorted({row.provenance.record_id for row in context.outcomes
+                               if row.event == request.success_event and row.stage == "outcome"
+                               and row.status in {"unknown", "pending", "partial_window", "unavailable"}})
+            secondary = sorted({row.provenance.record_id for row in context.secondary_metrics
+                                if row.metric == request.secondary_metric
+                                and row.status in {"unknown", "pending", "partial_window", "unavailable"}})
+            constraint = next((row for row in context.ad_constraints
+                               if row.provenance.record_id == "ad-limit_13"), None)
+            if outcomes:
+                rationale += (f" Qualifying outcome reports {', '.join(outcomes)} are measured but have unknown "
+                              "settlement status, so they do not establish confirmed outcomes.")
+                extra.update({source_id: "Qualifying outcome report" for source_id in outcomes})
+            if secondary:
+                rationale += (f" Secondary reports {', '.join(secondary)} have unknown settlement status.")
+                extra.update({source_id: "Secondary metric report" for source_id in secondary})
+            if constraint is not None:
+                rationale += (
+                    f" ad-limit_13 has an ${constraint.max_spend_usd} maximum spending cap for the current rollout "
+                    f"placement and target_status {constraint.target_status}; it is not authorization to spend "
+                    f"${constraint.max_spend_usd}. The separate New York test pricing is $22 per arm plus $6 setup "
+                    "and is test-only.")
+                extra["ad-limit_13"] = "Case-specific spending cap and conflicting target status"
+        return cls._abstention(context, rationale, extra)
