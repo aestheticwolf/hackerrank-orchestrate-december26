@@ -28,3 +28,4 @@ dist/
 *.gguf
 ollama_models/
 model_cache/
+agent_traces/
